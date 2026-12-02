@@ -159,8 +159,6 @@ export async function* detectChangedFiles(
         path: string,
         maxBytes?: number,
     ): Promise<PrepFile | "deferred" | undefined> => {
-        const exceedsBudget = (size: number | undefined) =>
-            maxBytes !== undefined && (size === undefined || !(size >= 0 && size <= maxBytes));
         let deferred = false;
         throwIfStopped();
         try {
@@ -178,7 +176,8 @@ export async function* detectChangedFiles(
                 logWrite(`${path} older than the last backup, skipping`);
                 return;
             }
-            if (exceedsBudget(stat.size)) {
+            const size = stat.size;
+            if (maxBytes !== undefined && (size === undefined || !(size >= 0 && size <= maxBytes))) {
                 deferred = true;
                 return "deferred";
             }
@@ -191,7 +190,7 @@ export async function* detectChangedFiles(
                 }
                 return;
             }
-            if (exceedsBudget(content.byteLength)) {
+            if (maxBytes !== undefined && content.byteLength !== size) {
                 deferred = true;
                 return "deferred";
             }

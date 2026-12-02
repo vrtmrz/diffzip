@@ -523,6 +523,44 @@ Deno.test("differential backup: defers file bytes above the read-ahead budget", 
     }
 });
 
+Deno.test("differential backup: rechecks metadata if a file changes size during read-ahead", async () => {
+    const toc: FileInfos = { "gone.md": tocEntry("old-digest") };
+    const newContents = textBuffer("new version");
+    const vault = makeVault({});
+    let releaseCheck = () => {};
+    const lastCheck = new Promise<void>((resolve) => { releaseCheck = resolve; });
+    let catalogueReady = false;
+    let reads = 0;
+    vault.isFileExists = async () => {
+        await lastCheck;
+        catalogueReady = true;
+        return false;
+    };
+    vault.stat = async () => catalogueReady
+        ? { mtime: 2000, size: newContents.byteLength }
+        : { mtime: 1000, size: 1 };
+    vault.readBinary = async () => {
+        reads++;
+        if (!catalogueReady) {
+            setTimeout(releaseCheck, 0);
+        }
+        return newContents;
+    };
+
+    const timeout = setTimeout(releaseCheck, 1000);
+    try {
+        const changes = await collect(detectChangedFiles(
+            false, false, mockProgress(), mockProgress(), () => {},
+            toc, ["new.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+        ));
+        assertEquals(reads, 2, "retry a changed-size file after catalogue checks");
+        const file = changes[1];
+        assert(!("kind" in file) && file.mtime === 2000, "use the metadata from the retried read");
+    } finally {
+        clearTimeout(timeout);
+    }
+});
+
 Deno.test("differential backup: drains an active read when a concurrent catalogue check fails", async () => {
     const toc: FileInfos = { "gone.md": tocEntry("old-digest") };
     const vault = makeVault({
