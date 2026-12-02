@@ -60,7 +60,7 @@ function makeVault(
     return {
         normalizePath: (p: string) => p,
         isFileExists: async (p: string) => p in files,
-        stat: async (p: string) => (p in files ? { mtime: files[p].mtime } : false),
+        stat: async (p: string) => (p in files ? { mtime: files[p].mtime, size: files[p].content.byteLength } : false),
         readBinary: async (p: string) => (p in files ? files[p].content : false),
     };
 }
@@ -355,12 +355,6 @@ Deno.test("detectChangedFiles: bounds direct vault checks and emits deletions in
         finished.push(path);
         return !absent.has(path);
     };
-    let statAfterChecks = false;
-    vault.stat = async () => {
-        statAfterChecks = finished.length === paths.length - 1;
-        return false;
-    };
-
     const changes = await collect(detectChangedFiles(
         false, false, mockProgress(), mockProgress(), () => {},
         toc, ["new.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
@@ -372,7 +366,7 @@ Deno.test("detectChangedFiles: bounds direct vault checks and emits deletions in
     assertEquals(changes, [...absent].map((filename) => ({
         kind: "missing", filename, modifiedTime: today.getTime(),
     })), "the catalogue receives deletions in its original order");
-    assert(statAfterChecks, "the second phase must wait for all existence checks");
+    assertEquals(finished.length, paths.length - 1, "the scan must finish every applicable existence check");
 });
 
 for (const reason of ["cancellation", "failure"] as const) {
@@ -412,7 +406,7 @@ for (const reason of ["cancellation", "failure"] as const) {
 
         const source = detectChangedFiles(
             false, false, mockProgress(), mockProgress(), throwIfCancelled,
-            toc, ["new.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+            toc, [paths[4]], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
         );
         let failure: unknown;
         try {
@@ -428,6 +422,145 @@ for (const reason of ["cancellation", "failure"] as const) {
         assertEquals(finished.length, started.length, "all started checks must settle before returning");
     });
 }
+
+Deno.test("differential backup: prepares content during TOC checks and puts late deletions in the first ZIP", async () => {
+    const toc: FileInfos = {
+        "changed.md": tocEntry("old-digest"),
+        "gone.md": tocEntry("deleted-digest"),
+    };
+    const vault = makeVault({
+        "changed.md": { content: textBuffer("new contents"), mtime: 1577836800000 },
+        "new.md": { content: textBuffer("new file"), mtime: 1577836800000 },
+    });
+    const readBinary = vault.readBinary.bind(vault);
+    let changedPathChecked = false;
+    let lateCheckFinished = false;
+    let readAhead = false;
+    vault.isFileExists = async (path) => {
+        if (path === "changed.md") {
+            changedPathChecked = true;
+            return true;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        lateCheckFinished = true;
+        return false;
+    };
+    vault.readBinary = async (path) => {
+        if (path === "changed.md") {
+            assert(changedPathChecked, "check the same path for deletion before reading it");
+            readAhead = !lateCheckFinished;
+        }
+        return await readBinary(path);
+    };
+
+    const changes = detectChangedFiles(
+        false, false, mockProgress(), mockProgress(), () => {},
+        toc, ["changed.md", "new.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+    );
+    const batches = await collect(packBatches(
+        planBatches(changes, 1, 0), (i) => `backup-${i}.zip`, toc, today.getTime(),
+        () => {}, mockProgress(), mockProgress(), JSON.stringify,
+    ));
+
+    assert(readAhead, "start reading files while the last deletion check is pending");
+    assertEquals(batches.map((batch) => batch.fileCount), [1, 1], "the ZIP count limit still applies");
+    assertEquals(batches[0].nextToc["gone.md"].missing, true, "include the late deletion in the first catalogue");
+    const firstZip = await extractZipText(batches[0].zipData);
+    assertEquals(firstZip["changed.md"], "new contents", "include the first changed file in the first ZIP");
+    assertEquals(parseBackupInfo(firstZip[InfoFile])["gone.md"].missing, true, "embed the merged catalogue");
+});
+
+Deno.test("differential backup: defers file bytes above the read-ahead budget", async () => {
+    const toc: FileInfos = { "gone.md": tocEntry("deleted-digest") };
+    const content = new ArrayBuffer(5 * 1024 * 1024);
+    const vault = makeVault({
+        "first.bin": { content, mtime: today.getTime() },
+        "second.bin": { content, mtime: today.getTime() },
+    });
+    const stat = vault.stat.bind(vault);
+    const readBinary = vault.readBinary.bind(vault);
+    let releaseCheck = () => {};
+    const lastCheck = new Promise<void>((resolve) => { releaseCheck = resolve; });
+    let checked = false;
+    const earlyReads: string[] = [];
+    vault.isFileExists = async () => {
+        await lastCheck;
+        checked = true;
+        return false;
+    };
+    vault.stat = async (path) => {
+        const info = await stat(path);
+        if (path === "second.bin" && info) {
+            if (checked) {
+                return { ...info, mtime: info.mtime + 1000 };
+            }
+            // Its bytes must wait even though its size is now available.
+            setTimeout(releaseCheck, 0);
+        }
+        return info;
+    };
+    vault.readBinary = async (path) => {
+        if (!checked) {
+            earlyReads.push(path);
+        }
+        return await readBinary(path);
+    };
+
+    const timeout = setTimeout(releaseCheck, 1000);
+    try {
+        const changes = await collect(detectChangedFiles(
+            false, false, mockProgress(), mockProgress(), () => {},
+            toc, ["first.bin", "second.bin"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+        ));
+        assertEquals(earlyReads, ["first.bin"], "pause before reading a second file that would exceed the budget");
+        assertEquals(changes.map((change) => change.filename), ["gone.md", "first.bin", "second.bin"],
+            "continue the scan in order after the catalogue is ready");
+        const second = changes[2];
+        assert(!("kind" in second) && second.mtime === today.getTime() + 1000,
+            "read fresh metadata after deferring a file");
+    } finally {
+        clearTimeout(timeout);
+    }
+});
+
+Deno.test("differential backup: drains an active read when a concurrent catalogue check fails", async () => {
+    const toc: FileInfos = { "gone.md": tocEntry("old-digest") };
+    const vault = makeVault({
+        "new.md": { content: textBuffer("new contents"), mtime: today.getTime() },
+        "untouched.md": { content: textBuffer("later file"), mtime: today.getTime() },
+    });
+    const readBinary = vault.readBinary.bind(vault);
+    const failure = new Error("Catalogue lookup failed");
+    const reads: string[] = [];
+    let finalReadSettled = false;
+    vault.isFileExists = async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        throw failure;
+    };
+    vault.readBinary = async (path) => {
+        reads.push(path);
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+        finalReadSettled = true;
+        return await readBinary(path);
+    };
+
+    const changes = detectChangedFiles(
+        false, false, mockProgress(), mockProgress(), () => {},
+        toc, ["new.md", "untouched.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+    );
+    let caught: unknown;
+    try {
+        await changes.next();
+    } catch (error) {
+        caught = error;
+    } finally {
+        await changes.return();
+    }
+
+    assert(caught === failure, "preserve the original lookup error before any batch can be emitted");
+    assertEquals(reads, ["new.md"], "do not start a second read after the failure");
+    assert(finalReadSettled, "wait for the started read to finish");
+});
 
 Deno.test("detectChangedFiles: skipDeleted=true suppresses TocUpdate for missing file", async () => {
     const toc: FileInfos = { "gone.md": { ...tocEntry("some-digest"), filename: "gone.md" } };

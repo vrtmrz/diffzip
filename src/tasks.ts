@@ -18,7 +18,7 @@ export interface VaultReader {
     readonly type?: StorageAccessorType;
     normalizePath(path: string): string;
     isFileExists(path: string): Promise<boolean>;
-    stat(path: string): Promise<false | { mtime: number }>;
+    stat(path: string): Promise<false | { mtime: number; size?: number }>;
     readBinary(path: string): Promise<ArrayBuffer | false>;
 }
 export type PrepFile = { filename: string; content: XByteArray; digest: string; mtime: number; size: number };
@@ -35,6 +35,8 @@ export type ArchivedBatch = {
 };
 const TOC_PROGRESS_INTERVAL_MS = 333;
 const DIRECT_VAULT_CHECK_BATCH_SIZE = 4;
+const MAX_READ_AHEAD_FILES = 32;
+const MAX_READ_AHEAD_BYTES = 8 * 1024 * 1024;
 
 async function* detectMissingFiles(
     entries: [string, FileInfo][],
@@ -44,6 +46,7 @@ async function* detectMissingFiles(
     throwIfCancelled: () => void,
     log: (message: string) => void,
     modifiedTime: number,
+    onChecked: (count: number) => void,
 ): AsyncGenerator<TocUpdate, void, void> {
     progress.total = entries.length;
     // Normal vault lookups use Obsidian's in-memory index.
@@ -84,6 +87,7 @@ async function* detectMissingFiles(
                 return result.value;
             });
         throwIfCancelled();
+        onChecked(Math.min(start + batchSize, entries.length));
         for (const filename of missingPaths) {
             if (filename !== undefined) {
                 log(`File ${filename} is missing`);
@@ -111,53 +115,148 @@ export async function* detectChangedFiles(
     today: Date,
     mode: "differential" | "full" = "differential"
 ): AsyncGenerator<PrepFile | TocUpdate, void, void> {
-    const catalogueEntries = mode === "differential" ? Object.entries(toc) : [];
-    yield* detectMissingFiles(catalogueEntries, vaultAccess, missingFileProgress, skipDeleted, throwIfCancelled, log, today.getTime());
-
-    // ── Phase 2: scan vault for changed files ─────────────────────────
-
-    // const changedFiles: PrepFile[] = [];
-    const normalFiles = allFiles.filter(
-        (e) =>
-            !e.startsWith(backupFolder + sep) && !e.startsWith(settings.restoreFolder + sep)
+    const entries = mode === "differential" ? Object.entries(toc) : [];
+    const paths = allFiles.filter((path) =>
+        !path.startsWith(backupFolder + sep) && !path.startsWith(settings.restoreFolder + sep)
     );
-    checkingProgress.total = normalFiles.length;
-    for (const path of normalFiles) {
+    checkingProgress.total = paths.length;
+
+    const checkPositions = new Map<string, number>();
+    if (paths.length > 0) {
+        entries.forEach(([filename, entry], index) => {
+            if (!entry.missing) {
+                checkPositions.set(filename, index + 1);
+            }
+        });
+    }
+
+    let checkedThrough = 0;
+    let waiting: { count: number; resume: () => void } | undefined;
+    const waitForChecks = (count: number) => {
+        if (count <= checkedThrough) {
+            return;
+        }
+        // The file reader has at most one outstanding wait.
+        return new Promise<void>((resume) => { waiting = { count, resume }; });
+    };
+    const checked = (count: number) => {
+        checkedThrough = count;
+        if (waiting && waiting.count <= count) {
+            const { resume } = waiting;
+            waiting = undefined;
+            resume();
+        }
+    };
+
+    let stopped = false;
+    const throwIfStopped = () => {
+        if (stopped) {
+            throw new Error("Backup file preparation stopped.");
+        }
         throwIfCancelled();
+    };
+    const prepareFile = async (
+        path: string,
+        maxBytes?: number,
+    ): Promise<PrepFile | "deferred" | undefined> => {
+        const exceedsBudget = (size: number | undefined) =>
+            maxBytes !== undefined && (size === undefined || !(size >= 0 && size <= maxBytes));
+        let deferred = false;
+        throwIfStopped();
         try {
             checkingProgress.note = `Processing ${ellipsisMiddle(path)}`;
             const stat = await vaultAccess.stat(path);
-            throwIfCancelled();
+            throwIfStopped();
             if (!stat) {
                 logMessage(`Archiving: Could not read stat ${path}`);
                 if (mode === "full") {
                     throw new Error(`Could not read stat for ${path}`);
                 }
-                continue;
+                return;
             }
             if (mode !== "full" && onlyNew && path in toc && stat.mtime <= toc[path].mtime) {
                 logWrite(`${path} older than the last backup, skipping`);
-                continue;
+                return;
+            }
+            if (exceedsBudget(stat.size)) {
+                deferred = true;
+                return "deferred";
             }
             const content = await vaultAccess.readBinary(path);
+            throwIfStopped();
             if (!content) {
                 logMessage(`Archiving: Could not read ${path}`);
                 if (mode === "full") {
-                    throw new Error(`Could not read ${path}`);
+                    throw new Error(`Could not read file ${path}`);
                 }
-                continue;
+                return;
             }
-            const f = new Uint8Array(content);
-            const digest = await computeDigest(f);
+            if (exceedsBudget(content.byteLength)) {
+                deferred = true;
+                return "deferred";
+            }
+            const bytes = new Uint8Array(content);
+            const digest = await computeDigest(bytes);
+            throwIfStopped();
             if (mode !== "full" && path in toc && toc[path].digest === digest) {
                 logWrite(`${path} Not changed`);
-                continue;
+                return;
             }
-            // changedFiles.push({ filename: path, content: f, digest, mtime: stat.mtime, size: f.byteLength });
-            yield { filename: path, content: f, digest, mtime: stat.mtime, size: f.byteLength }
+            return { filename: path, content: bytes, digest, mtime: stat.mtime, size: bytes.byteLength };
         } finally {
-            checkingProgress.value++;
+            if (!deferred) {
+                checkingProgress.value++;
+            }
         }
+    };
+
+    const readyFiles: PrepFile[] = [];
+    let nextPath = 0;
+    const readAhead = async () => {
+        let bufferedBytes = 0;
+        while (checkedThrough < entries.length && nextPath < paths.length
+            && readyFiles.length < MAX_READ_AHEAD_FILES && bufferedBytes < MAX_READ_AHEAD_BYTES) {
+            const path = paths[nextPath];
+            const ownCheck = waitForChecks(checkPositions.get(path) ?? 0);
+            if (ownCheck) {
+                await ownCheck;
+            }
+            if (checkedThrough === entries.length) {
+                return;
+            }
+            const file = await prepareFile(path, MAX_READ_AHEAD_BYTES - bufferedBytes);
+            if (file === "deferred") {
+                return;
+            }
+            nextPath++;
+            if (file) {
+                readyFiles.push(file);
+                bufferedBytes += file.size;
+            }
+        }
+    };
+
+    const pending = readAhead();
+    void pending.catch(() => undefined);
+    try {
+        // The planner receives every deletion before any prepared file.
+        yield* detectMissingFiles(entries, vaultAccess, missingFileProgress, skipDeleted, throwIfCancelled, log, today.getTime(), checked);
+        await pending;
+        checkPositions.clear();
+        for (let ready = readyFiles.shift(); ready; ready = readyFiles.shift()) {
+            throwIfCancelled();
+            yield ready;
+        }
+        for (; nextPath < paths.length; nextPath++) {
+            const file = await prepareFile(paths[nextPath]);
+            if (file && file !== "deferred") {
+                yield file;
+            }
+        }
+    } finally {
+        stopped = true;
+        checked(entries.length);
+        await pending.catch(() => undefined);
     }
 }
 
