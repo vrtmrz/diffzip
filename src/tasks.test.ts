@@ -15,6 +15,7 @@ import { DEFAULT_SETTINGS, InfoFile } from "./types.ts";
 import { chooseEmbeddedCatalogueName } from "./BackupCatalogue.ts";
 import { computeDigest } from "./util.ts";
 import { Extractor } from "./Archive.ts";
+import { StorageAccessorTypes } from "./StorageAccessor/storage-accessor-types.ts";
 
 
 declare const Deno: {
@@ -290,6 +291,143 @@ Deno.test("detectChangedFiles: checks the catalogue in order while limiting prog
     assertEquals(updates.at(-1), paths.length, "completion should report the exact entry count");
     assert(updates.length <= 101, `expected at most 101 progress updates, saw ${updates.length}`);
 });
+
+Deno.test("detectChangedFiles: reports progress after 333 ms even below one percent", async () => {
+    const paths = Array.from({ length: 1000 }, (_, index) => `file-${index}.md`);
+    const toc: FileInfos = Object.fromEntries(paths.map((path) => [path, tocEntry("stored-digest")]));
+    const vault = makeVault({});
+    let checked = 0;
+    let now = 0;
+    vault.isFileExists = async () => {
+        checked++;
+        if (checked === 2) {
+            now = 332;
+        } else if (checked === 3) {
+            now = 333;
+        }
+        return true;
+    };
+    const updates: number[] = [];
+    const progress: ProgressReporter = {
+        ...mockProgress(),
+        get value() { return updates.at(-1) ?? 0; },
+        set value(count) { updates.push(count); },
+    };
+
+    const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+    try {
+        await collect(detectChangedFiles(
+            false, false, progress, mockProgress(), () => {},
+            toc, [], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+        ));
+    } finally {
+        if (originalNow) {
+            Object.defineProperty(performance, "now", originalNow);
+        } else {
+            Reflect.deleteProperty(performance, "now");
+        }
+    }
+
+    assertEquals(updates.slice(0, 3), [1, 3, 13], "report on time or count from the previous update");
+    assertEquals(updates.at(-1), paths.length, "completion reports every examined entry");
+});
+
+Deno.test("detectChangedFiles: bounds direct vault checks and emits deletions in catalogue order", async () => {
+    const paths = Array.from({ length: 10 }, (_, index) => `file-${index}.md`);
+    const absent = new Set([paths[0], paths[1]]);
+    const alreadyDeleted = paths[4];
+    const toc: FileInfos = Object.fromEntries(paths.map((path) => [path, {
+        ...tocEntry("stored-digest"), missing: path === alreadyDeleted,
+    }]));
+    const vault = { ...makeVault({}), type: StorageAccessorTypes.DIRECT };
+    const started: string[] = [];
+    const finished: string[] = [];
+    let peak = 0;
+    vault.isFileExists = async (path) => {
+        started.push(path);
+        peak = Math.max(peak, started.length - finished.length);
+        if (path === paths[0]) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        } else {
+            await Promise.resolve();
+        }
+        finished.push(path);
+        return !absent.has(path);
+    };
+    let statAfterChecks = false;
+    vault.stat = async () => {
+        statAfterChecks = finished.length === paths.length - 1;
+        return false;
+    };
+
+    const changes = await collect(detectChangedFiles(
+        false, false, mockProgress(), mockProgress(), () => {},
+        toc, ["new.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+    ));
+
+    assertEquals(peak, 4, "at most four adapter checks should run together");
+    assertEquals(started, paths.filter((path) => path !== alreadyDeleted), "skip previously missing entries");
+    assertEquals(finished[0], paths[1], "the fixture completes the second check before the first");
+    assertEquals(changes, [...absent].map((filename) => ({
+        kind: "missing", filename, modifiedTime: today.getTime(),
+    })), "the catalogue receives deletions in its original order");
+    assert(statAfterChecks, "the second phase must wait for all existence checks");
+});
+
+for (const reason of ["cancellation", "failure"] as const) {
+    Deno.test(`detectChangedFiles: drains direct vault checks on ${reason}`, async () => {
+        const paths = Array.from({ length: 8 }, (_, index) => `file-${index}.md`);
+        const toc: FileInfos = Object.fromEntries(paths.map((path) => [path, tocEntry("stored-digest")]));
+        const vault = { ...makeVault({}), type: StorageAccessorTypes.DIRECT };
+        const stopped = new Error(reason);
+        let cancelled = false;
+        const started: string[] = [];
+        const finished: string[] = [];
+        vault.isFileExists = async (filename) => {
+            started.push(filename);
+            try {
+                if (filename === paths[0]) {
+                    await Promise.resolve();
+                    if (reason === "failure") {
+                        throw stopped;
+                    }
+                    cancelled = true;
+                } else {
+                    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                }
+                return false;
+            } finally {
+                finished.push(filename);
+            }
+        };
+        vault.stat = async () => {
+            throw new Error("The file scan must not start after a stop");
+        };
+        const throwIfCancelled = () => {
+            if (cancelled) {
+                throw stopped;
+            }
+        };
+
+        const source = detectChangedFiles(
+            false, false, mockProgress(), mockProgress(), throwIfCancelled,
+            toc, ["new.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+        );
+        let failure: unknown;
+        try {
+            await source.next();
+        } catch (error) {
+            failure = error;
+        } finally {
+            await source.return();
+        }
+
+        assert(failure === stopped, "a stopped check must not yield a deletion");
+        assertEquals(started, paths.slice(0, 4), "no further checks after a stop");
+        assertEquals(finished.length, started.length, "all started checks must settle before returning");
+    });
+}
 
 Deno.test("detectChangedFiles: skipDeleted=true suppresses TocUpdate for missing file", async () => {
     const toc: FileInfos = { "gone.md": { ...tocEntry("some-digest"), filename: "gone.md" } };

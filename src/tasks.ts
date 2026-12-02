@@ -1,3 +1,4 @@
+import { delay } from "octagonal-wheels/promises";
 import { Archiver } from "./Archive.ts";
 import { chooseEmbeddedCatalogueName, encodeCatalogue } from "./BackupCatalogue.ts";
 /** Minimal progress-reporting interface used by the generator functions. */
@@ -8,11 +9,13 @@ export interface ProgressReporter {
     isCancelled: boolean;
 }
 import { applySendBatchToToc, type TocUpdate } from "./SyncPlanner.ts";
-import { type DiffZipBackupSettings, type FileInfos, type XByteArray } from "./types.ts";
+import { StorageAccessorTypes, type StorageAccessorType } from "./StorageAccessor/storage-accessor-types.ts";
+import { type DiffZipBackupSettings, type FileInfo, type FileInfos, type XByteArray } from "./types.ts";
 import { computeDigest, ellipsisMiddle } from "./util.ts";
 
 /** Minimal vault-access interface used by {@link detectChangedFiles}. */
 export interface VaultReader {
+    readonly type?: StorageAccessorType;
     normalizePath(path: string): string;
     isFileExists(path: string): Promise<boolean>;
     stat(path: string): Promise<false | { mtime: number }>;
@@ -30,6 +33,66 @@ export type ArchivedBatch = {
     batchIndex: number;
     fileCount: number;
 };
+const TOC_PROGRESS_INTERVAL_MS = 333;
+const DIRECT_VAULT_CHECK_BATCH_SIZE = 4;
+
+async function* detectMissingFiles(
+    entries: [string, FileInfo][],
+    vault: VaultReader,
+    progress: ProgressReporter,
+    skipDeleted: boolean,
+    throwIfCancelled: () => void,
+    log: (message: string) => void,
+    modifiedTime: number,
+): AsyncGenerator<TocUpdate, void, void> {
+    progress.total = entries.length;
+    // Normal vault lookups use Obsidian's in-memory index.
+    const batchSize = vault.type === StorageAccessorTypes.DIRECT ? DIRECT_VAULT_CHECK_BATCH_SIZE : 1;
+    const progressStep = Math.max(1, Math.ceil(entries.length / 100));
+    let checkedEntries = 0;
+    let reportedEntries = 0;
+    let nextReportAt = performance.now() + TOC_PROGRESS_INTERVAL_MS;
+    let nextUiTurnAt = nextReportAt;
+
+    const checkEntry = async ([filename, info]: [string, FileInfo]) => {
+        const missing = !info.missing && !(await vault.isFileExists(vault.normalizePath(filename))) && !skipDeleted;
+        const now = performance.now();
+        checkedEntries++;
+        if (reportedEntries === 0 || checkedEntries === entries.length
+            || checkedEntries - reportedEntries >= progressStep || now >= nextReportAt) {
+            progress.value = checkedEntries;
+            reportedEntries = checkedEntries;
+            nextReportAt = now + TOC_PROGRESS_INTERVAL_MS;
+        }
+        if (now >= nextUiTurnAt && checkedEntries < entries.length) {
+            nextUiTurnAt = now + TOC_PROGRESS_INTERVAL_MS;
+            // Let the progress dialogue paint and handle cancellation during long scans.
+            await delay(0);
+        }
+        return missing ? filename : undefined;
+    };
+
+    for (let start = 0; start < entries.length; start += batchSize) {
+        throwIfCancelled();
+        // Drain every started check before honouring a failure or cancellation.
+        const missingPaths = batchSize === 1
+            ? [await checkEntry(entries[start])]
+            : (await Promise.allSettled(entries.slice(start, start + batchSize).map(checkEntry))).map((result) => {
+                if (result.status === "rejected") {
+                    throw result.reason;
+                }
+                return result.value;
+            });
+        throwIfCancelled();
+        for (const filename of missingPaths) {
+            if (filename !== undefined) {
+                log(`File ${filename} is missing`);
+                yield { kind: "missing", filename, modifiedTime };
+            }
+        }
+    }
+}
+
 export async function* detectChangedFiles(
     onlyNew = false,
     skipDeleted: boolean = false,
@@ -48,28 +111,8 @@ export async function* detectChangedFiles(
     today: Date,
     mode: "differential" | "full" = "differential"
 ): AsyncGenerator<PrepFile | TocUpdate, void, void> {
-    // ── Phase 1: detect missing files ────────────────────────────────
     const catalogueEntries = mode === "differential" ? Object.entries(toc) : [];
-    missingFileProgress.total = catalogueEntries.length;
-    // Each progress update measures the layout. Report roughly once per percentage point.
-    const progressStep = Math.max(1, Math.ceil(catalogueEntries.length / 100));
-    let checkedEntries = 0;
-    for (const [filename, fileInfo] of catalogueEntries) {
-        throwIfCancelled();
-        try {
-            if (fileInfo.missing) continue;
-            if (!(await vaultAccess.isFileExists(vaultAccess.normalizePath(filename)))) {
-                if (skipDeleted) continue;
-                log(`File ${filename} is missing`);
-                yield { kind: "missing", filename, modifiedTime: today.getTime() };
-            }
-        } finally {
-            checkedEntries++;
-            if (checkedEntries === 1 || checkedEntries === catalogueEntries.length || checkedEntries % progressStep === 0) {
-                missingFileProgress.value = checkedEntries;
-            }
-        }
-    }
+    yield* detectMissingFiles(catalogueEntries, vaultAccess, missingFileProgress, skipDeleted, throwIfCancelled, log, today.getTime());
 
     // ── Phase 2: scan vault for changed files ─────────────────────────
 
