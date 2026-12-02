@@ -17,6 +17,7 @@ import {
 import {
     executeFetch,
     executeSend,
+    PartialSendError,
     type BackupStorageAdapter,
     type SyncEngineOptions,
     type VaultDeleteAdapter,
@@ -442,6 +443,77 @@ Deno.test("executeSend: writeTOC failure rolls back written ZIP files", async ()
     assert(thrown!.message.includes("TOC update failed"), "error should mention TOC update failure");
     assertEquals(backup.bins.size, 0, "Written ZIP should be rolled back when TOC write fails");
     assertEquals(backup.deleted.length, 1, "Written ZIP should be deleted during rollback");
+});
+
+Deno.test("executeSend compresses the next ZIP during upload and publishes catalogues in order", async () => {
+    const vault = new MemoryVault();
+    vault.addFile("first.md", "first", BASE_MTIME);
+    vault.addFile("second.md", "second", BASE_MTIME);
+    const backup = new MemoryBackup();
+    const firstUpload = Promise.withResolvers<void>();
+    const secondCompression = Promise.withResolvers<void>();
+    const releaseUpload = Promise.withResolvers<void>();
+    const normalWrite = backup.writeBinary.bind(backup);
+    backup.writeBinary = async (path, data) => {
+        if (path.endsWith("archive-0.zip")) {
+            firstUpload.resolve();
+            await releaseUpload.promise;
+        }
+        return await normalWrite(path, data);
+    };
+    const published: string[][] = [];
+    const sending = executeSend([sendItem("first.md"), sendItem("second.md")], vault, backup, async () => ({}),
+        (index) => `archive-${index}.zip`, {
+            ...defaultOptions,
+            maxFilesInZip: 1,
+            compressArchive(files) {
+                if (files.some(({ filename }) => filename === "second.md")) {
+                    secondCompression.resolve();
+                }
+                return Promise.resolve(new Uint8Array([1, 2, 3]));
+            },
+            publishToc(toc) {
+                published.push(Object.keys(toc));
+                return Promise.resolve();
+            },
+        });
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+        const deadline = new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error("The next ZIP did not start compressing during upload")), 1_000);
+        });
+        await Promise.race([Promise.all([firstUpload.promise, secondCompression.promise]), deadline]);
+        assertEquals(published, [], "No catalogue should mention an incomplete upload");
+    } finally {
+        clearTimeout(timeoutId);
+        releaseUpload.resolve();
+        await sending;
+    }
+    assertEquals(published, [["first.md"], ["first.md", "second.md"]], "The second catalogue must retain the first batch");
+});
+
+Deno.test("executeSend reports the published prefix after a later compression failure", async () => {
+    const vault = new MemoryVault();
+    const backup = new MemoryBackup();
+    vault.addFile("first.md", "first", BASE_MTIME);
+    vault.addFile("second.md", "second", BASE_MTIME);
+    const result = await executeSend([sendItem("first.md"), sendItem("second.md")], vault, backup, async () => ({}),
+        (index) => `archive-${index}.zip`, {
+            ...defaultOptions,
+            maxFilesInZip: 1,
+            compressArchive(files) {
+                if (files.some(({ filename }) => filename === "second.md")) {
+                    return Promise.reject(new Error("compression failed"));
+                }
+                return Promise.resolve(new Uint8Array([1, 2, 3]));
+            },
+        }).then(() => null, (error: unknown) => error);
+    assert(result instanceof PartialSendError && result.publishedBatches === 1, "The first ZIP publication must be reported");
+    const published = backup.toc;
+    if (published === null) {
+        throw new Error("The first catalogue should remain published");
+    }
+    assertEquals(Object.keys(parseFencedJson<TocMap>(decodeText(published))), ["first.md"], "Only the first batch is published");
 });
 
 // ── executeFetch tests ─────────────────────────────────────────────

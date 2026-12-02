@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from "svelte";
 	import type { SyncAction, SyncItem, SyncOperation } from "./SyncRemoteDialog.ts";
 
 	interface Props {
@@ -9,7 +10,7 @@
 
 	let { initialItems, onApply, onCancel }: Props = $props();
 
-	let items = $state<SyncItem[]>(initialItems.map((i) => ({ ...i })));
+	let items = $state<SyncItem[]>(untrack(() => initialItems.map((i) => ({ ...i }))));
 	let showSame = $state(false);
 	let applying = $state(false);
 
@@ -55,6 +56,15 @@
 		items = items.map((i) => ({
 			...i,
 			action: i.defaultAction,
+		}));
+	}
+
+	function syncKeepingBoth() {
+		items = items.map((item) => ({
+			...item,
+			action: item.operation === "Conflict" && item.allowedActions.includes("Keep Both")
+				? "Keep Both"
+				: item.defaultAction,
 		}));
 	}
 
@@ -115,11 +125,12 @@
 											type="radio"
 											name={`action-${item.filename}`}
 											value={action}
+											aria-label={action}
 											checked={item.action === action}
 											onchange={() => setAction(item.filename, action)}
 										/>
 										<span class="action-emoji" title={action}>
-											{action === "None" ? "⊘" : action === "Fetch" ? "⬇️" : "⬆️"}
+											{action === "None" ? "⊘" : action === "Fetch" ? "⬇️" : action === "Send" ? "⬆️" : "⧉"}
 										</span>
 									</label>
 								{/each}
@@ -149,6 +160,7 @@
 	<div class="diffzip-sync-buttons">
 		<button onclick={clear}>Clear</button>
 		<button onclick={sync}>Sync</button>
+		<button onclick={syncKeepingBoth}>Sync and Keep Both</button>
 		<button onclick={syncWithDeletion}>Sync W/ deletion</button>
 		<button onclick={fetchAll}>Fetch All</button>
 		<button onclick={sendAll}>Send All</button>

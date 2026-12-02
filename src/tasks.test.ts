@@ -12,6 +12,7 @@ import { detectChangedFiles, packBatches, planBatches, type PrepFile, type Progr
 import type { TocUpdate } from "./SyncPlanner.ts";
 import type { FileInfo, FileInfos } from "./types.ts";
 import { DEFAULT_SETTINGS, InfoFile } from "./types.ts";
+import { chooseEmbeddedCatalogueName } from "./BackupCatalogue.ts";
 import { computeDigest } from "./util.ts";
 import { Extractor } from "./Archive.ts";
 
@@ -339,6 +340,75 @@ Deno.test("detectChangedFiles: readBinary failures are skipped and logged", asyn
     assertEquals(messages, ["Archiving: Could not read unreadable.md"], "read failure should be logged");
 });
 
+Deno.test("detectChangedFiles: full mode includes unchanged files and creates no missing updates", async () => {
+    const content = textBuffer("unchanged content");
+    const digest = await computeDigest(new Uint8Array(content));
+    const toc: FileInfos = {
+        "unchanged.md": { ...tocEntry(digest, 1000), filename: "unchanged.md" },
+        "deleted.md": { ...tocEntry("deleted-digest", 1000), filename: "deleted.md" },
+    };
+    const vault = makeVault({ "unchanged.md": { content, mtime: 1000 } });
+    const missingProgress = mockProgress();
+
+    const results = await collect(
+        detectChangedFiles(
+            true, false, missingProgress, mockProgress(), () => {},
+            toc, ["unchanged.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today, "full",
+        ),
+    );
+
+    assertEquals(results.length, 1, "full mode archives the unchanged file");
+    assert(!("kind" in results[0]), "full mode yields a file, not a tombstone");
+    assertEquals((results[0] as PrepFile).filename, "unchanged.md", "eligible file is included");
+    assertEquals(missingProgress.total, 0, "full mode does not scan TOC entries for missing paths");
+});
+
+Deno.test("detectChangedFiles: full mode stops on a stat failure", async () => {
+    const vault: VaultReader = {
+        normalizePath: (p: string) => p,
+        isFileExists: async () => true,
+        stat: async () => false,
+        readBinary: async () => false,
+    };
+    let failure: unknown;
+
+    try {
+        await collect(
+            detectChangedFiles(
+                false, false, mockProgress(), mockProgress(), () => {},
+                {}, ["statless.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today, "full",
+            ),
+        );
+    } catch (error) {
+        failure = error;
+    }
+
+    assert(failure instanceof Error && failure.message.includes("statless.md"), "stat failure aborts the full scan");
+});
+
+Deno.test("detectChangedFiles: full mode stops on a read failure", async () => {
+    const vault: VaultReader = {
+        normalizePath: (p: string) => p,
+        isFileExists: async () => true,
+        stat: async () => ({ mtime: 1000 }),
+        readBinary: async () => false,
+    };
+    let failure: unknown;
+
+    try {
+        await collect(
+            detectChangedFiles(
+                false, false, mockProgress(), mockProgress(), () => {},
+                {}, ["unreadable.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today, "full",
+            ),
+        );
+    } catch (error) {
+        failure = error;
+    }
+
+    assert(failure instanceof Error && failure.message.includes("unreadable.md"), "read failure aborts the full scan");
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // packBatches
 // ─────────────────────────────────────────────────────────────────────────────
@@ -450,6 +520,102 @@ Deno.test("packBatches: nextToc reflects file and missing TocUpdates", async () 
     assertEquals(batch.nextToc["gone.md"].missing, true, "gone.md marked missing in TOC");
     assertEquals(batch.nextToc["note.md"].missing, false, "note.md not missing in TOC");
     assertEquals(batch.nextToc["note.md"].digest, `d-note.md`, "digest from PrepFile");
+    assertEquals(batch.nextToc["note.md"].history.at(-1)?.fullBackupId, undefined, "differential history is not tagged");
+});
+
+Deno.test("packBatches: fullBackupId annotates only newly appended history", async () => {
+    const toc: FileInfos = {
+        "note.md": {
+            filename: "note.md",
+            digest: "old",
+            mtime: 1000,
+            history: [{ zipName: "old.zip", modified: "1970-01-01T00:00:01.000Z", processed: 100, digest: "old" }],
+        },
+    };
+    const [batch] = await collect(
+        packBatches(
+            fromItems([{ files: [makeFile("note.md", 4)], missingUpdates: [] }]),
+            (_i) => "full-0.zip",
+            toc,
+            9000,
+            () => {},
+            mockProgress(),
+            mockProgress(),
+            JSON.stringify,
+            "run-1",
+        ),
+    );
+
+    assertEquals(batch.nextToc["note.md"].history.length, 2, "previous history is preserved");
+    assertEquals(batch.nextToc["note.md"].history[0].fullBackupId, undefined, "previous history stays untagged");
+    assertEquals(batch.nextToc["note.md"].history[1].fullBackupId, "run-1", "new history records the run ID");
+});
+
+Deno.test("packBatches: root backupinfo.md remains distinct from the embedded catalogue", async () => {
+    const content = textBuffer("user backup information");
+    const file: PrepFile = {
+        filename: InfoFile,
+        content: new Uint8Array(content) as PrepFile["content"],
+        digest: "user-info",
+        mtime: 1577836800000,
+        size: content.byteLength,
+    };
+    const [batch] = await collect(
+        packBatches(
+            fromItems([{ files: [file], missingUpdates: [] }]),
+            () => "backupinfo-user.zip",
+            emptyToc(),
+            9000,
+            () => {},
+            mockProgress(),
+            mockProgress(),
+            JSON.stringify,
+        ),
+    );
+    const extracted = await extractZipText(batch.zipData);
+    const catalogueName = chooseEmbeddedCatalogueName([InfoFile]);
+
+    assert(catalogueName !== InfoFile, "embedded catalogue uses a distinct root member name");
+    assertEquals(extracted[InfoFile], "user backup information", "user file retains its content");
+    assertEquals(
+        parseBackupInfo(extracted[catalogueName]),
+        batch.nextToc,
+        "embedded catalogue remains available under its selected name",
+    );
+});
+
+Deno.test("packBatches: nested backupinfo.md paths do not collide with the embedded catalogue", async () => {
+    const content = textBuffer("nested user content");
+    const filename = InfoFile + "/notes.md";
+    const file: PrepFile = {
+        filename,
+        content: new Uint8Array(content) as PrepFile["content"],
+        digest: "nested-info",
+        mtime: 1577836800000,
+        size: content.byteLength,
+    };
+    const [batch] = await collect(
+        packBatches(
+            fromItems([{ files: [file], missingUpdates: [] }]),
+            () => "backupinfo-folder.zip",
+            emptyToc(),
+            9000,
+            () => {},
+            mockProgress(),
+            mockProgress(),
+            JSON.stringify,
+        ),
+    );
+    const extracted = await extractZipText(batch.zipData);
+    const catalogueName = chooseEmbeddedCatalogueName([filename]);
+
+    assert(catalogueName !== InfoFile, "embedded catalogue avoids the colliding root folder name");
+    assertEquals(extracted[filename], "nested user content", "nested user file is preserved");
+    assertEquals(
+        parseBackupInfo(extracted[catalogueName]),
+        batch.nextToc,
+        "embedded catalogue remains available under its selected name",
+    );
 });
 
 Deno.test("backup pipeline: incremental runs handle add, modify, delete, same-mtime modify, and recreate", async () => {

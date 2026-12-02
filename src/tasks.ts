@@ -1,4 +1,5 @@
 import { Archiver } from "./Archive.ts";
+import { chooseEmbeddedCatalogueName } from "./BackupCatalogue.ts";
 /** Minimal progress-reporting interface used by the generator functions. */
 export interface ProgressReporter {
     total: number;
@@ -7,7 +8,7 @@ export interface ProgressReporter {
     isCancelled: boolean;
 }
 import { applySendBatchToToc, type TocUpdate } from "./SyncPlanner.ts";
-import { type DiffZipBackupSettings, type FileInfos, InfoFile, type XByteArray } from "./types.ts";
+import { type DiffZipBackupSettings, type FileInfos, type XByteArray } from "./types.ts";
 import { computeDigest, ellipsisMiddle } from "./util.ts";
 
 /** Minimal vault-access interface used by {@link detectChangedFiles}. */
@@ -45,20 +46,23 @@ export async function* detectChangedFiles(
     sep: string,
     settings: DiffZipBackupSettings,
     today: Date,
+    mode: "differential" | "full" = "differential"
 ): AsyncGenerator<PrepFile | TocUpdate, void, void> {
     // ── Phase 1: detect missing files ────────────────────────────────
-    missingFileProgress.total = Object.keys(toc).length;
-    for (const [filename, fileInfo] of Object.entries(toc)) {
-        throwIfCancelled();
-        try {
-            if (fileInfo.missing) continue;
-            if (!(await vaultAccess.isFileExists(vaultAccess.normalizePath(filename)))) {
-                if (skipDeleted) continue;
-                log(`File ${filename} is missing`);
-                yield { kind: "missing", filename, modifiedTime: today.getTime() };
+    missingFileProgress.total = mode === "full" ? 0 : Object.keys(toc).length;
+    if (mode === "differential") {
+        for (const [filename, fileInfo] of Object.entries(toc)) {
+            throwIfCancelled();
+            try {
+                if (fileInfo.missing) continue;
+                if (!(await vaultAccess.isFileExists(vaultAccess.normalizePath(filename)))) {
+                    if (skipDeleted) continue;
+                    log(`File ${filename} is missing`);
+                    yield { kind: "missing", filename, modifiedTime: today.getTime() };
+                }
+            } finally {
+                missingFileProgress.value++;
             }
-        } finally {
-            missingFileProgress.value++;
         }
     }
 
@@ -78,20 +82,26 @@ export async function* detectChangedFiles(
             throwIfCancelled();
             if (!stat) {
                 logMessage(`Archiving: Could not read stat ${path}`);
+                if (mode === "full") {
+                    throw new Error(`Could not read stat for ${path}`);
+                }
                 continue;
             }
-            if (onlyNew && path in toc && stat.mtime <= toc[path].mtime) {
+            if (mode !== "full" && onlyNew && path in toc && stat.mtime <= toc[path].mtime) {
                 logWrite(`${path} older than the last backup, skipping`);
                 continue;
             }
             const content = await vaultAccess.readBinary(path);
             if (!content) {
                 logMessage(`Archiving: Could not read ${path}`);
+                if (mode === "full") {
+                    throw new Error(`Could not read ${path}`);
+                }
                 continue;
             }
             const f = new Uint8Array(content);
             const digest = await computeDigest(f);
-            if (path in toc && toc[path].digest === digest) {
+            if (mode !== "full" && path in toc && toc[path].digest === digest) {
                 logWrite(`${path} Not changed`);
                 continue;
             }
@@ -167,7 +177,8 @@ export async function* packBatches(
     throwIfCancelled: () => void,
     fileArchivedProgress: ProgressReporter,
     fileProcessingProgress: ProgressReporter,
-    stringifyYaml: (obj: unknown) => string
+    stringifyYaml: (obj: unknown) => string,
+    fullBackupId?: string
 ): AsyncGenerator<ArchivedBatch, void, void> {
     let currentToc = toc;
     let batchIndex = 0;
@@ -185,6 +196,16 @@ export async function* packBatches(
             updates.push({ kind: "file", filename: f.filename, digest: f.digest, mtime: f.mtime });
         }
         const nextToc = applySendBatchToToc(currentToc, updates, zipName, processedAt);
+        if (fullBackupId !== undefined) {
+            for (const update of updates) {
+                const history = nextToc[update.filename].history;
+                const appendedHistory = history[history.length - 1];
+                if (appendedHistory?.zipName === zipName && appendedHistory.processed === processedAt) {
+                    const fullHistoryEntry = appendedHistory as typeof appendedHistory & { fullBackupId?: string };
+                    fullHistoryEntry.fullBackupId = fullBackupId;
+                }
+            }
+        }
 
         // Build ZIP
         const zip = new Archiver();
@@ -208,7 +229,10 @@ export async function* packBatches(
             });
         }
         throwIfCancelled();
-        zip.addTextFile(`\`\`\`\n${stringifyYaml(nextToc)}\n\`\`\`\n`, InfoFile, { mtime: Date.now() });
+        const embeddedCatalogueName = chooseEmbeddedCatalogueName(files.map((file) => file.filename));
+        const fence = String.fromCharCode(96).repeat(3);
+        const catalogueText = fence + "\n" + stringifyYaml(nextToc) + "\n" + fence + "\n";
+        zip.addTextFile(catalogueText, embeddedCatalogueName, { mtime: Date.now() });
         throwIfCancelled();
         const buf = await zip.finalize();
 

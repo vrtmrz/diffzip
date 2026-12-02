@@ -71,8 +71,9 @@
     },
     "dependencies": {
         "@vrtmrz/obsidian-plugin-kit": "0.1.7",
+        "@vrtmrz/rpc": "0.1.0",
         "@vrtmrz/ui-interactions": "0.1.2",
         "fflate": "^0.8.3",
-        "octagonal-wheels": "0.1.54"
+        "octagonal-wheels": "0.1.57"
     }
 }

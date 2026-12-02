@@ -270,6 +270,8 @@
 
 .diffzip-sync-progress-message {
     min-height: 1.2em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .diffzip-sync-progress-buttons {

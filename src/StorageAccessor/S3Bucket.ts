@@ -5,6 +5,17 @@ import { StorageAccessor } from "./StorageAccessor.ts";
 import { FileType, StorageAccessorTypes } from "./storage-accessor-types.ts";
 import { toArrayBuffer } from "../util.ts";
 
+type S3ReadError = {
+    name?: string;
+    Code?: string;
+    code?: string;
+};
+
+function isMissingS3Key(error: unknown): boolean {
+    if (typeof error != "object" || error === null) return false;
+    const candidate = error as S3ReadError;
+    return candidate.name === "NoSuchKey" || candidate.Code === "NoSuchKey" || candidate.code === "NoSuchKey";
+}
 
 export class S3Bucket extends StorageAccessor {
     type = StorageAccessorTypes.S3;
@@ -74,6 +85,50 @@ export class S3Bucket extends StorageAccessor {
         if (!result.Body) return false;
         const resultByteArray = await result.Body.transformToByteArray() as Uint8Array<ArrayBuffer>;
         return toArrayBuffer(resultByteArray);
+    }
+
+    override async readVersionedTOC(path: string, mode: "decoded" | "raw" = "decoded"): Promise<{ content: ArrayBuffer | null; revision: string | null }> {
+        const client = await this.getClient();
+        let result;
+        try {
+            result = await client.getObject({
+                Bucket: this.settings.bucket,
+                Key: path,
+                ResponseCacheControl: "no-cache",
+            });
+        } catch (error) {
+            if (isMissingS3Key(error)) return { content: null, revision: null };
+            throw error;
+        }
+
+        if (typeof result.ETag !== "string" || result.ETag.length === 0) {
+            throw new Error("S3 did not return an ETag for the TOC at " + path);
+        }
+        if (!result.Body) {
+            throw new Error("S3 returned no body for the TOC at " + path);
+        }
+
+        const stored = toArrayBuffer(await result.Body.transformToByteArray());
+        return {
+            content: mode === "raw" ? stored : await this.decodeBinaryForStorage(stored),
+            revision: result.ETag,
+        };
+    }
+
+    override async writeVersionedTOC(path: string, data: ArrayBuffer, revision: string | null): Promise<void> {
+        await this.ensureDirectory(path);
+        const client = await this.getClient();
+        const stored = await this.encodeBinaryForStorage(data);
+        const result = await client.putObject({
+            Bucket: this.settings.bucket,
+            Key: path,
+            Body: new Uint8Array(stored),
+            IfMatch: revision === null ? undefined : revision,
+            IfNoneMatch: revision === null ? "*" : undefined,
+        });
+        if (~~((result.$metadata.httpStatusCode ?? 500) / 100) != 2) {
+            throw new Error("S3 did not confirm publishing the TOC at " + path);
+        }
     }
 
     async deleteBinary(path: string): Promise<boolean> {

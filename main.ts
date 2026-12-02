@@ -3,6 +3,7 @@ import * as fflate from "fflate";
 import {
     getStorageForBackup,
     getStorageForVault,
+    getStorageInstance,
     getStorageTypeForBackupAccess,
     getStorageTypeForVaultAccess,
     StorageAccessorTypes,
@@ -26,16 +27,36 @@ import { DiffZipSettingTab } from "./src/DiffZipSettingTab.ts";
 import { ProgressFragment } from "./src/ProgressFragment.ts";
 import { CombinedFragment } from "./src/CombinedFragment.ts";
 import { SyncProgressDialog } from "./src/SyncProgressDialog.ts";
-import { detectChangedFiles, planBatches, packBatches, type ArchivedBatch } from "./src/tasks.ts";
+import { detectChangedFiles, planBatches, packBatches } from "./src/tasks.ts";
+import { planFullRestore, writeBackupBatches } from "./src/FullBackup.ts";
+import { encodeCatalogue, openBackupCatalogue, type BackupCatalogue } from "./src/BackupCatalogue.ts";
+import { readBackupArchive, readBackupMember } from "./src/BackupArchive.ts";
+import { createArchiveWorker } from "./src/ArchiveWorkerClient.ts";
+import archiveWorkerSource from "diffzip:archive-worker";
+import { checkSyncCancellation, createSyncVault, isVaultFilePath } from "./src/SyncVault.ts";
+import { executeSend, PartialSendError, type SendItem } from "./src/SyncEngine.ts";
+import {
+    executePreservingSync, planPreservingSync,
+    type PreservingSyncPlan, type PreservingSyncProgress, type SyncVersion,
+} from "./src/PreservingSync.ts";
 import { delay } from "octagonal-wheels/promises";
 import { createObsidianUi, type UiInteractions } from "@vrtmrz/obsidian-plugin-kit/ui";
 import { confirmRestore } from "./src/restoreConfirmation.ts";
 import { createDiffZipWakeLock, runWithDiffZipWakeLock, type DiffZipWakeLockLabel } from "./src/wakeLock.ts";
 
+type BackupTarget = { storage: StorageAccessor; folder: string };
+export type BackupSession = { target: BackupTarget; catalogue: BackupCatalogue };
+
+function positiveMebibytes(value: number): number {
+    return Number.isFinite(value) && value > 0 ? value * 1024 * 1024 : 0;
+}
+
 export default class DiffZipBackupPlugin extends Plugin {
     settings!: DiffZipBackupSettings;
     ui!: UiInteractions;
     readonly operationWakeLock = createDiffZipWakeLock();
+    private syncRunning = false;
+    private readonly activeArchiveWorkers = new Set<() => void>();
 
     runWhileAwake<T>(label: DiffZipWakeLockLabel, task: () => T | PromiseLike<T>): Promise<T> {
         return runWithDiffZipWakeLock(this.operationWakeLock, label, task);
@@ -138,6 +159,220 @@ export default class DiffZipBackupPlugin extends Plugin {
         return files;
     }
 
+    captureBackupTarget(): BackupTarget {
+        const storage = getStorageInstance(getStorageTypeForBackupAccess(this), {
+            app: this.app,
+            settings: { ...this.settings },
+        });
+        return { storage, folder: this.backupFolder };
+    }
+
+    async openBackupSession(target = this.captureBackupTarget()): Promise<BackupSession> {
+        const { storage, folder } = target;
+        const path = storage.normalizePath(`${folder}${storage.sep}${InfoFile}`);
+        return { target, catalogue: await openBackupCatalogue(storage, path, parseYaml, stringifyYaml) };
+    }
+
+    private vaultBackupFolder(target: BackupTarget): string {
+        const { storage, folder } = target;
+        if (storage.type !== StorageAccessorTypes.EXTERNAL) {
+            return storage.normalizePath(folder);
+        }
+        const adapter = this.app.vault.adapter as { getFullPath?: (path: string) => string };
+        const root = adapter.getFullPath?.("");
+        if (root === undefined) {
+            return folder;
+        }
+        const sep = storage.sep;
+        const prefix = root.endsWith(sep) ? root : root + sep;
+        const targetPath = storage.normalizePath(folder);
+        const compare = (value: string) => sep === "\\" ? value.toLowerCase() : value;
+        if (!compare(targetPath).startsWith(compare(prefix))) {
+            return folder;
+        }
+        return targetPath.slice(prefix.length).split(sep).join("/");
+    }
+
+    syncScope(target: BackupTarget) {
+        const { settings } = target.storage;
+        const ignoredPaths = [
+            this.manifest.dir, this.vaultBackupFolder(target), settings.restoreFolder, "node_modules", ".git",
+            `${this.app.vault.configDir}/trash`, `${this.app.vault.configDir}/workspace.json`,
+            `${this.app.vault.configDir}/workspace-mobile.json`, ".trash",
+        ].filter((path): path is string => typeof path === "string" && path !== "");
+        return (path: string) => isVaultFilePath(path) &&
+            !ignoredPaths.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) &&
+            (settings.includeHiddenFolder || !path.split("/").some((part) => part.startsWith(".")));
+    }
+
+    async scanSyncVault(include: (path: string) => boolean, report?: (path: string) => void, signal?: AbortSignal) {
+        const vault = createSyncVault(this.app, this.vaultAccess);
+        const versions = new Map<string, SyncVersion>();
+        for (const path of await this.getAllFiles()) {
+            checkSyncCancellation(signal);
+            if (!include(path)) {
+                continue;
+            }
+            report?.(path);
+            const file = await vault.readLocal(path);
+            if (file === null) {
+                throw new Error(`Local file disappeared during scanning: ${path}`);
+            }
+            versions.set(path, { digest: await computeDigest(new Uint8Array(file.data)), mtime: file.mtime });
+        }
+        return versions;
+    }
+
+    async sendSyncFiles(
+        items: readonly SendItem[],
+        session: BackupSession,
+        progress?: (note: string) => void,
+        signal?: AbortSignal,
+        vault = this.vaultAccess,
+    ) {
+        if (items.length === 0) {
+            return { sentCount: 0, oversizedFiles: [] };
+        }
+        const { storage, folder } = session.target;
+        const { catalogue } = session;
+        const now = new Date().toISOString().replace(/[.:]/g, "-");
+        const runId = `${now}-${crypto.randomUUID()}`;
+        await catalogue.verify();
+        const worker = createArchiveWorker(archiveWorkerSource, signal);
+        if (worker) {
+            this.activeArchiveWorkers.add(worker.close);
+        }
+        try {
+            return await executeSend(
+                items,
+                vault,
+                storage,
+                () => Promise.resolve(catalogue.toc),
+                (index) => `${runId}-sync-${index + 1}.zip`,
+                {
+                    backupFolder: folder,
+                    sep: storage.sep,
+                    maxFilesInZip: storage.settings.maxFilesInZip,
+                    maxTotalSizeInZip: positiveMebibytes(storage.settings.maxTotalSizeInZip),
+                    maxSize: positiveMebibytes(storage.settings.maxSize),
+                    serializeYaml: stringifyYaml,
+                    publishToc: (toc) => catalogue.publish(toc),
+                    throwIfCancelled: () => checkSyncCancellation(signal),
+                    compressArchive: worker?.compress,
+                },
+                progress,
+            );
+        } finally {
+            if (worker) {
+                this.activeArchiveWorkers.delete(worker.close);
+                worker.close();
+            }
+        }
+    }
+
+    async runPreservingPlan(
+        plan: PreservingSyncPlan,
+        session: BackupSession,
+        onProgress?: (event: PreservingSyncProgress) => void,
+        signal?: AbortSignal,
+        onPushProgress?: (note: string) => void,
+    ) {
+        const { target, catalogue } = session;
+        const vault = this.vaultAccess;
+        return await executePreservingSync(plan, catalogue.toc, {
+            ...createSyncVault(this.app, vault),
+            readRemote: (path, archive) => readBackupMember(target.storage, target.folder, archive, path),
+            push: async (versions) => {
+                await this.sendSyncFiles(
+                    versions.map(({ path, digest }) => ({ filename: path, expectedDigest: digest })),
+                    session,
+                    onPushProgress,
+                    signal,
+                    vault,
+                );
+            },
+            verifyRemote: () => catalogue.verify(),
+        }, { onProgress, signal });
+    }
+
+    async runExclusiveSync<T>(task: () => Promise<T>): Promise<T> {
+        if (this.syncRunning) {
+            throw new Error("A sync is already running in this vault.");
+        }
+        this.syncRunning = true;
+        try {
+            return await this.runWhileAwake("preserving-sync", task);
+        } finally {
+            this.syncRunning = false;
+        }
+    }
+
+    private async syncAutomatically() {
+        const controller = new AbortController();
+        const progress = new ProgressFragment({ title: "Checking files", total: 0 });
+        const dialog = new SyncProgressDialog(this.app, {
+            title: "Sync Remote Backup and Keep Both",
+            content: progress.fragment,
+            onCancel: () => controller.abort(),
+        });
+        dialog.open();
+        const copies = new Set<string>();
+        try {
+            await this.runExclusiveSync(async () => {
+                const session = await this.openBackupSession();
+                const include = this.syncScope(session.target);
+                const { storage, folder } = session.target;
+                const destination = storage.type === StorageAccessorTypes.S3
+                    ? [storage.type, storage.settings.endPoint, storage.settings.bucket, storage.normalizePath(folder)]
+                    : [storage.type, storage.normalizePath(folder)];
+                const id = await computeDigest(new TextEncoder().encode(JSON.stringify(destination)));
+                const baselineKey = `${this.manifest.id}:sync-baseline:${id}`;
+                const stored: unknown = this.app.loadLocalStorage(baselineKey);
+                const common = new Map<string, string>();
+                if (stored !== null && typeof stored === "object" && !Array.isArray(stored)) {
+                    for (const [path, digest] of Object.entries(stored)) {
+                        if (typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)) {
+                            common.set(path, digest);
+                        }
+                    }
+                }
+                const local = await this.scanSyncVault(include, (path) => { progress.note = path; }, controller.signal);
+                const plan = planPreservingSync(local, session.catalogue.toc, common, include);
+                const result = await this.runPreservingPlan(plan, session, ({ stage, path }) => {
+                    progress.title = stage === "push" ? "Push" : stage === "replace" ? "Applying remote files" : "Pull";
+                    if (path) {
+                        progress.note = path;
+                        if (stage === "copy") {
+                            copies.add(path);
+                        }
+                    }
+                }, controller.signal, (note) => {
+                    progress.title = "Push";
+                    progress.note = note;
+                });
+                for (const [path, digest] of result.common) {
+                    common.set(path, digest);
+                }
+                this.app.saveLocalStorage(baselineKey, Object.fromEntries(common));
+                const summary = [`Sync completed. Pulled ${result.pulled.length}, pushed ${result.pushed.length}.`];
+                if (result.held.length > 0) {
+                    summary.push(`Held for review (${result.held.length}): ${result.held.map(({ path }) => path).join(", ")}`);
+                }
+                if (result.copies.length > 0) {
+                    summary.push(`Conflict copies: ${result.copies.join(", ")}`);
+                }
+                dialog.finish(summary.join("\n"));
+            });
+        } catch (error) {
+            const committed = error instanceof PartialSendError ? ` Published ZIP batches: ${error.publishedBatches}.` : "";
+            const message = controller.signal.aborted
+                ? "Sync stopped. Saved changes can be used on the next run." + committed
+                : `Sync failed: ${error instanceof Error ? error.message : String(error)}`;
+            const saved = copies.size > 0 ? `\nConflict copies: ${Array.from(copies).join(", ")}` : "";
+            dialog.finish(message + saved);
+        }
+    }
+
     async loadTOC() {
         let toc = {} as FileInfos;
         const tocFilePath = this.backups.normalizePath(`${this.backupFolder}${this.sep}${InfoFile}`);
@@ -205,24 +440,31 @@ export default class DiffZipBackupPlugin extends Plugin {
         );
     }
 
-    private async createZipWithoutWakeLock(verbosity: boolean, onlyNew: boolean, skipDeleted: boolean) {
+    async createFullBackup() {
+        return await this.runWhileAwake("full-backup", () =>
+            this.createZipWithoutWakeLock(true, false, false, "full")
+        );
+    }
+
+    private async createZipWithoutWakeLock(
+        verbosity: boolean,
+        onlyNew: boolean,
+        skipDeleted: boolean,
+        mode: "differential" | "full" = "differential",
+    ) {
         const key = "proc-zip-process-" + Date.now();
         const log = verbosity
             ? (msg: string, key?: string) => this.logWrite(msg, key)
             : (msg: string, key?: string) => this.logMessage(msg, key);
-        const allFiles = await this.getAllFiles();
-        const toc = await this.loadTOC();
+        const full = mode === "full";
         const today = new Date();
-        const secondsInDay = ~~(today.getTime() / 1000 - today.getTimezoneOffset() * 60) % 86400;
-        const baseFileName = `${today.getFullYear()}-${today.getMonth() + 1}-${today.getDate()}-${secondsInDay}.zip`;
-        const makeZipName = (batchIndex: number) =>
-            batchIndex === 0 ? baseFileName : baseFileName.replace(/\.zip$/, `-${batchIndex + 1}.zip`);
+        const runId = `${today.toISOString().replace(/[.:]/g, "-")}-${crypto.randomUUID()}`;
+        const makeZipName = (batchIndex: number) => `${runId}-${mode}-${batchIndex + 1}.zip`;
 
         let cancelRequested = false;
         const cancelledError = new Error("Sync cancelled");
         const fragmentOption = {
             total: 0,
-            onComplete: () => onCloseProgress(),
             onProgress: () => {},
         } as const;
 
@@ -258,7 +500,7 @@ export default class DiffZipBackupPlugin extends Plugin {
         const buildProgressContent = () => combinedFragment.rebuildFragment();
 
         const progressDialog = new SyncProgressDialog(this.app, {
-            title: "Creating Differential Backup",
+            title: full ? "Creating Full Backup" : "Creating Differential Backup",
             content: buildProgressContent(),
             onCancel: () => {
                 if (cancelRequested) return;
@@ -274,21 +516,6 @@ export default class DiffZipBackupPlugin extends Plugin {
             }
         };
 
-        const onCloseProgress = () => {
-            if (progressDialog == undefined) return;
-            if (
-                [
-                    missingFileProgress,
-                    checkingProgress,
-                    fileProcessingProgress,
-                    fileArchivedProgress,
-                    uploadingProgress,
-                ].every((e) => e.isCompleted || e.isCancelled)
-            ) {
-                progressDialog.finish("Backup completed.");
-            }
-        };
-
         const finishCancelled = () => {
             missingFileProgress.isCancelled = true;
             checkingProgress.isCancelled = true;
@@ -301,9 +528,12 @@ export default class DiffZipBackupPlugin extends Plugin {
         };
 
         try {
-            // ── Phase 1+2+3: detect → plan (streaming pipeline) ────────────────
-            const maxTotalSizeInZip =
-                this.settings.maxTotalSizeInZip > 0 ? this.settings.maxTotalSizeInZip * 1024 * 1024 : 0;
+            const { target, catalogue } = await this.openBackupSession();
+            const { storage, folder } = target;
+            const allFiles = await this.getAllFiles();
+            const toc = catalogue.toc;
+            // Detect eligible files and group them within the configured limits.
+            const maxTotalSizeInZip = positiveMebibytes(storage.settings.maxTotalSizeInZip);
             const detectGen = detectChangedFiles(
                 onlyNew,
                 skipDeleted,
@@ -313,19 +543,17 @@ export default class DiffZipBackupPlugin extends Plugin {
                 toc,
                 allFiles,
                 this.vaultAccess,
-                this.backupFolder,
+                this.vaultBackupFolder(target),
                 (msg, key) => this.logMessage(msg, key),
                 (msg, key) => this.logWrite(msg, key),
                 log,
-                this.sep,
-                this.settings,
-                today
+                this.vaultAccess.sep,
+                storage.settings,
+                today,
+                mode,
             );
-            const plannedGen = planBatches(detectGen, this.settings.maxFilesInZip, maxTotalSizeInZip);
+            const plannedGen = planBatches(detectGen, storage.settings.maxFilesInZip, maxTotalSizeInZip);
 
-            // ── Phase 4: pack archives and upload (pipeline: build N+1 while uploading N) ──
-            let totalZipped = 0;
-            let totalBatches = 0;
             const archiveGen = packBatches(
                 plannedGen,
                 makeZipName,
@@ -334,72 +562,60 @@ export default class DiffZipBackupPlugin extends Plugin {
                 throwIfCancelled,
                 fileArchivedProgress,
                 fileProcessingProgress,
-                stringifyYaml
+                stringifyYaml,
+                full ? runId : undefined,
             );
-            // Prefetch-1: start building the first archive immediately
-            let pending: Promise<IteratorResult<ArchivedBatch, void>> = archiveGen.next();
-            try {
-                while (true) {
-                    const result = await pending;
-                    if (result.done) break;
-                    const { zipName, zipData: buf, nextToc, batchIndex, fileCount } = result.value;
-                    totalBatches = batchIndex + 1;
-                    // BackPressure=1: kick off building next archive in parallel with this upload
-                    pending = archiveGen.next();
-
-                    uploadingProgress.total = buf.byteLength;
+            const { totalBatches, totalFiles } = await writeBackupBatches(
+                archiveGen,
+                async ({ zipName, zipData }) => {
+                    uploadingProgress.total = zipData.byteLength;
                     uploadingProgress.value = 0;
-                    const step = this.settings.maxSize === 0 ? buf.byteLength + 1 : this.settings.maxSize * 1024 * 1024;
-                    let pieceCount = buf.byteLength > step ? 1 : 0;
-                    for (const chunk of pieces(buf, step)) {
+                    const maxSize = positiveMebibytes(storage.settings.maxSize);
+                    const step = maxSize > 0 ? maxSize : zipData.byteLength + 1;
+                    let part = zipData.byteLength > step ? 1 : 0;
+                    for (const chunk of pieces(zipData, step)) {
                         throwIfCancelled();
-                        const outZipFile = this.backups.normalizePath(
-                            `${this.backupFolder}${this.sep}${zipName}${pieceCount === 0 ? "" : "." + `00${pieceCount}`.slice(-3)}`
-                        );
-                        pieceCount++;
-                        uploadingProgress.note = `Committing ${ellipsisMiddle(outZipFile)}`;
-                        if (!(await this.backups.writeBinary(outZipFile, toArrayBuffer(chunk)))) {
-                            throw new Error(`Creating ${outZipFile} has been failed!`);
+                        const suffix = part === 0 ? "" : "." + String(part).padStart(3, "0");
+                        const path = storage.normalizePath(`${folder}${storage.sep}${zipName}${suffix}`);
+                        if (!(await storage.writeBinary(path, toArrayBuffer(chunk)))) {
+                            throw new Error(`Could not save ${zipName}${suffix}.`);
                         }
+                        part++;
                         uploadingProgress.value += chunk.byteLength;
                     }
-                    // Flush ToC after upload completes
-                    const tocFilePath = this.backups.normalizePath(`${this.backupFolder}${this.sep}${InfoFile}`);
+                },
+                async (nextToc) => {
                     throwIfCancelled();
-                    if (
-                        !(await this.backups.writeTOC(
-                            tocFilePath,
-                            toArrayBuffer(new TextEncoder().encode(`\`\`\`\n${stringifyYaml(nextToc)}\n\`\`\`\n`))
-                        ))
-                    ) {
-                        throw new Error(`Updating TOC has been failed!`);
-                    }
-                    log(`Backup batch ${batchIndex + 1} written (${fileCount} files)`, key);
-                    totalZipped += fileCount;
-                }
-            } catch (e) {
-                pending.catch(() => {}); // suppress unhandled rejection from concurrent build
-                throw e;
-            }
+                    uploadingProgress.note = "Publishing backup information";
+                    await catalogue.publish(nextToc);
+                },
+                full ? "whole-run" : "per-batch",
+                ({ batchIndex, fileCount }) => log(`Backup batch ${batchIndex + 1} written (${fileCount} files)`, key),
+            );
             if (totalBatches === 0) {
                 fileArchivedProgress.isCancelled = true;
-                uploadingProgress.note = `No files have been changed. \nSkipping ZIP generation...`;
                 uploadingProgress.isCancelled = true;
-                progressDialog?.finish("No files have been changed.");
+                progressDialog.finish(full ? "There are no files in the backup scope." : "No files have been changed.");
                 return;
             }
             this.logMessage(
-                `${checkingProgress.total} files checked, ${totalZipped} zipped in ${totalBatches} batch(es).`,
+                `${checkingProgress.total} files checked, ${totalFiles} zipped in ${totalBatches} batch(es).`,
                 key
             );
+            progressDialog.finish("Backup completed.");
         } catch (e) {
             if (e === cancelledError) {
                 finishCancelled();
                 return;
             }
-            this.logMessage("Something went wrong while archiving", key);
-            this.logWrite(e instanceof Error ? e.message : String(e), key);
+            const reason = e instanceof Error ? e.message : String(e);
+            progressDialog.finish(`Backup failed: ${reason}`);
+            this.logWrite(reason, key);
         }
+    }
+
+    async extractSyncFiles(zipFile: string, files: string[], target?: BackupTarget): Promise<void> {
+        await this.extractWithoutWakeLock(zipFile, files, undefined, "", target);
     }
 
     async extract(zipFile: string, extractFiles: string[]): Promise<void>;
@@ -420,32 +636,11 @@ export default class DiffZipBackupPlugin extends Plugin {
         zipFile: string,
         extractFiles: string | string[],
         restoreAs: string | undefined,
-        restorePrefix: string
+        restorePrefix: string,
+        target = this.captureBackupTarget(),
+        expectedDigests?: ReadonlyMap<string, string>,
     ): Promise<void> {
         const hasMultipleSupplied = Array.isArray(extractFiles);
-        const zipPath = this.backups.normalizePath(`${this.backupFolder}${this.sep}${zipFile}`);
-        const zipF = await this.backups.isExists(zipPath);
-        let files = [] as string[];
-        if (zipF) {
-            files = [zipPath];
-        } else {
-            let hasNext = true;
-            let counter = 0;
-            do {
-                counter++;
-                const partialZipPath = zipPath + "." + `00${counter}`.slice(-3);
-                if (await this.backups.isExists(partialZipPath)) {
-                    files.push(partialZipPath);
-                } else {
-                    hasNext = false;
-                }
-            } while (hasNext);
-        }
-        if (files.length == 0) {
-            const message = `Archived ZIP files were not found: ${zipFile}`;
-            this.logMessage(message);
-            throw new Error(message);
-        }
         const restored = [] as string[];
 
         const extractor = new Extractor(
@@ -456,6 +651,9 @@ export default class DiffZipBackupPlugin extends Plugin {
                 return file.name === extractFiles;
             },
             async (file: string, dat: Uint8Array<ArrayBuffer>) => {
+                if (expectedDigests && (await computeDigest(dat)) !== expectedDigests.get(file)) {
+                    throw new Error(`The archived content of ${file} does not match the full backup.`);
+                }
                 const fileName = restoreAs ?? file;
                 const restoreTo = hasMultipleSupplied ? `${restorePrefix}${fileName}` : fileName;
                 if (await this.vaultAccess.writeBinary(restoreTo, toArrayBuffer(dat))) {
@@ -470,21 +668,9 @@ export default class DiffZipBackupPlugin extends Plugin {
             }
         );
 
-        const size = 1024 * 1024;
-        for (const file of files) {
-            this.logMessage(`Processing ${file}...`, "proc-zip-export-processing");
-            const binary = await this.backups.readBinary(file);
-            if (binary == null || binary === false) {
-                const message = `Could not read ${file}`;
-                this.logMessage(message);
-                throw new Error(message);
-            }
-            const chunks = pieces(new Uint8Array(binary), size);
-            for (const chunk of chunks) {
-                extractor.addZippedContent(chunk);
-            }
-        }
-        await extractor.finalise();
+        await readBackupArchive(target.storage, target.folder, zipFile, extractor, (path) => {
+            this.logMessage(`Processing ${path}...`, "proc-zip-export-processing");
+        });
         const expectedRestorePaths = hasMultipleSupplied
             ? extractFiles.map((file) => `${restorePrefix}${file}`)
             : [restoreAs ?? extractFiles];
@@ -735,6 +921,45 @@ export default class DiffZipBackupPlugin extends Plugin {
     // 	this._debugDialogue?.close();
     // }
 
+    async restoreFullBackup(id: string, prefix: string) {
+        const { target, catalogue } = await this.openBackupSession();
+        const filesByZip = planFullRestore(catalogue.toc, id);
+        const files = Array.from(filesByZip.values()).flat();
+        const processFileCount = files.length;
+        if (processFileCount === 0) {
+            this.logMessage("The selected full backup could not be found.");
+            return;
+        }
+        const directory = prefix.replace(/\/+$/, "");
+        if (files.some((path) => !isVaultFilePath(path)) || (prefix && !isVaultFilePath(directory))) {
+            this.logMessage("The backup or restore prefix contains an invalid vault path.");
+            return;
+        }
+        const restorePrefix = directory ? `${directory}/` : "";
+        const digests = new Map<string, string>();
+        for (const [zipName, paths] of filesByZip) {
+            for (const path of paths) {
+                const history = catalogue.toc[path].history.find((entry) =>
+                    entry.fullBackupId === id && entry.zipName === zipName && !entry.missing
+                );
+                if (typeof history?.digest !== "string" || !/^[0-9a-f]{64}$/.test(history.digest)) {
+                    this.logMessage(`The full backup has an invalid digest for ${path}.`);
+                    return;
+                }
+                digests.set(path, history.digest);
+            }
+        }
+        if (await confirmRestore(this.ui, { processFileCount, filesByZip, deleteMissing: false, deletingFiles: [] })) {
+            try {
+                await this.runWhileAwake("archive-restore", () =>
+                    this.executeVaultRestore(filesByZip, [], restorePrefix, target, digests)
+                );
+            } catch (error) {
+                this.logMessage(`Full backup restore stopped: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+    }
+
     async restoreVault(
         onlyNew = true,
         deleteMissing: boolean = false,
@@ -847,11 +1072,13 @@ export default class DiffZipBackupPlugin extends Plugin {
     private async executeVaultRestore(
         zipFileMap: ReadonlyMap<string, string[]>,
         deletingFiles: readonly string[],
-        prefix: string
+        prefix: string,
+        target?: BackupTarget,
+        expectedDigests?: ReadonlyMap<string, string>,
     ): Promise<void> {
         for (const [zipName, files] of zipFileMap) {
             this.logMessage(`Extracting ${zipName}...`);
-            await this.extractWithoutWakeLock(zipName, files, undefined, prefix);
+            await this.extractWithoutWakeLock(zipName, files, undefined, prefix, target, expectedDigests);
         }
         for (const filename of deletingFiles) {
             this.logWrite(`${filename}: deleting from the vault...`);
@@ -862,6 +1089,9 @@ export default class DiffZipBackupPlugin extends Plugin {
     }
     async onload() {
         this.register(() => {
+            for (const stop of this.activeArchiveWorkers) {
+                stop();
+            }
             void this.operationWakeLock.dispose();
         });
         this.ui = createObsidianUi(this.app);
@@ -872,16 +1102,20 @@ export default class DiffZipBackupPlugin extends Plugin {
         }
         this.app.workspace.onLayoutReady(() => this.onLayoutReady());
 
-        const openSyncDialog = () => {
+        const hasRemoteStorage = () => {
             const storageType = getStorageTypeForBackupAccess(this);
             if (storageType !== StorageAccessorTypes.S3 && storageType !== StorageAccessorTypes.EXTERNAL) {
                 new Notice(
                     "Remote storage is not configured. Please enable S3 or Desktop external folder in settings."
                 );
-                return;
+                return false;
             }
-            const d = new SyncRemoteDialog(this.app, this);
-            d.open();
+            return true;
+        };
+        const openSyncDialog = () => {
+            if (hasRemoteStorage()) {
+                new SyncRemoteDialog(this.app, this).open();
+            }
         };
 
         this.addCommand({
@@ -901,9 +1135,25 @@ export default class DiffZipBackupPlugin extends Plugin {
             },
         });
         this.addCommand({
+            id: "create-full-backup",
+            name: "Create Full Backup",
+            callback: async () => {
+                await this.createFullBackup();
+            },
+        });
+        this.addCommand({
             id: "check-and-mirror-remote",
             name: "Sync Remote Backup",
             callback: openSyncDialog,
+        });
+        this.addCommand({
+            id: "sync-remote-keep-both",
+            name: "Sync Remote Backup and Keep Both",
+            callback: async () => {
+                if (hasRemoteStorage()) {
+                    await this.syncAutomatically();
+                }
+            },
         });
 
         if (this.settings.showLegacyCommands) {
@@ -972,18 +1222,14 @@ export default class DiffZipBackupPlugin extends Plugin {
     }
 
     async resetToC() {
-        const toc = {} as FileInfos;
-        const tocFilePath = this.backups.normalizePath(`${this.backupFolder}${this.sep}${InfoFile}`);
-        // Update TOC
-        if (
-            await this.backups.writeTOC(
-                tocFilePath,
-                toArrayBuffer(new TextEncoder().encode(`\`\`\`\n${stringifyYaml(toc)}\n\`\`\`\n`))
-            )
-        ) {
-            this.logMessage(`Backup information has been reset`);
-        } else {
-            this.logMessage(`Backup information cannot reset`);
+        const { storage, folder } = this.captureBackupTarget();
+        const path = storage.normalizePath(`${folder}${storage.sep}${InfoFile}`);
+        try {
+            const current = await storage.readVersionedTOC(path, "raw");
+            await storage.writeVersionedTOC(path, encodeCatalogue({}, stringifyYaml), current.revision);
+            this.logMessage("Backup information has been reset");
+        } catch (error) {
+            this.logMessage(`Could not reset backup information: ${error instanceof Error ? error.message : String(error)}`);
         }
     }
 

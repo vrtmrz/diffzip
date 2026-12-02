@@ -12,6 +12,28 @@ if you want to view the source, please visit the github repository of this plugi
 
 const prod = (process.argv[2] === "production");
 
+const archiveWorker = {
+    name: "embedded-archive-worker",
+    setup(build) {
+        build.onResolve({ filter: /^diffzip:archive-worker$/ }, () => ({
+            namespace: "diffzip-worker", path: "archive",
+        }));
+        build.onLoad({ filter: /^archive$/, namespace: "diffzip-worker" }, async () => {
+            const worker = await esbuild.build({
+                entryPoints: ["src/ArchiveWorker.ts"],
+                target: "es2018",
+                platform: "browser",
+                format: "iife",
+                bundle: true,
+                write: false,
+                minify: prod,
+                metafile: true,
+            });
+            return { contents: worker.outputFiles[0].text, loader: "text", watchFiles: Object.keys(worker.metafile.inputs) };
+        });
+    },
+};
+
 const context = await esbuild.context({
 	banner: {
 		js: banner,
@@ -43,6 +65,7 @@ const context = await esbuild.context({
 	treeShaking: true,
 	outfile: "main.js",
 	plugins: [
+		archiveWorker,
 		sveltePlugin({
 			preprocess: sveltePreprocess({
 				preserveComments: false,

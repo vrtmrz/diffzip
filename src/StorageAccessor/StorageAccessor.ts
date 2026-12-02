@@ -5,7 +5,7 @@ import {
     type StorageAccessorType,
     FileType,
 } from "./storage-accessor-types.ts";
-import { toArrayBuffer } from "../util.ts";
+import { computeDigest, toArrayBuffer } from "../util.ts";
 
 const decryptCompatOpenSSL = OpenSSLCompat.CBC.decryptCBC;
 const encryptCompatOpenSSL = OpenSSLCompat.CBC.encryptCBC;
@@ -46,13 +46,33 @@ export abstract class StorageAccessor {
         return (await this.checkType(path)) != FileType.Missing;
     }
 
+    protected async decodeBinaryForStorage(data: ArrayBuffer): Promise<ArrayBuffer> {
+        if (!this.isLocal && this.settings.passphraseOfZip) {
+            return toArrayBuffer(
+                await decryptCompatOpenSSL(new Uint8Array(data), this.settings.passphraseOfZip, 10000),
+            );
+        }
+        return data;
+    }
+
+    protected async encodeBinaryForStorage(data: ArrayBuffer): Promise<ArrayBuffer> {
+        if (!this.isLocal && this.settings.passphraseOfZip) {
+            return toArrayBuffer(
+                await encryptCompatOpenSSL(new Uint8Array(data), this.settings.passphraseOfZip, 10000),
+            );
+        }
+        return data;
+    }
+
+    protected async revisionForStoredBinary(data: Uint8Array<ArrayBufferLike>): Promise<string> {
+        const bytes = new Uint8Array(toArrayBuffer(data));
+        return "sha256:" + await computeDigest(bytes);
+    }
+
     async readBinary(path: string, preventUseCache = false): Promise<ArrayBuffer | false> {
         const encryptedData = await this._readBinary(path, preventUseCache);
         if (encryptedData === false) return false;
-        if (!this.isLocal && this.settings.passphraseOfZip) {
-            return toArrayBuffer(await decryptCompatOpenSSL(new Uint8Array(encryptedData), this.settings.passphraseOfZip, 10000));
-        }
-        return encryptedData;
+        return this.decodeBinaryForStorage(encryptedData);
     }
 
     async readTOC(path: string): Promise<ArrayBuffer | false> {
@@ -60,11 +80,12 @@ export abstract class StorageAccessor {
         return await this._readBinary(path, true);
     }
 
+    readVersionedTOC(_path: string, _mode: "decoded" | "raw" = "decoded"): Promise<{ content: ArrayBuffer | null; revision: string | null }> {
+        throw new Error("Versioned TOC reads are unsupported for storage accessor: " + this.type);
+    }
+
     async writeBinary(path: string, data: ArrayBuffer): Promise<boolean> {
-        let content = data;
-        if (!this.isLocal && this.settings.passphraseOfZip) {
-            content = toArrayBuffer(await encryptCompatOpenSSL(new Uint8Array(data), this.settings.passphraseOfZip, 10000));
-        }
+        const content = await this.encodeBinaryForStorage(data);
         await this.ensureDirectory(path);
         return await this._writeBinary(path, content);
     }
@@ -73,6 +94,10 @@ export abstract class StorageAccessor {
         if (this.type != "normal") return this.writeBinary(path, data);
         await this.ensureDirectory(path);
         return await this._writeBinary(path, data);
+    }
+
+    writeVersionedTOC(_path: string, _data: ArrayBuffer, _revision: string | null): Promise<void> {
+        throw new Error("Versioned TOC writes are unsupported for storage accessor: " + this.type);
     }
 
     abstract _writeBinary(path: string, data: ArrayBuffer): Promise<boolean>;

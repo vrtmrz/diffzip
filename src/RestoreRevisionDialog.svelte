@@ -2,6 +2,7 @@
     import { onDestroy } from "svelte";
     import type DiffZipBackupPlugin from "../main.ts";
     import type { FileInfos } from "./types.ts";
+    import type { FullBackupRun } from "./FullBackup.ts";
     import { LATEST } from "./restoreConstants.ts";
 
     type RestoreMode = "new" | "all" | "all-delete";
@@ -16,11 +17,13 @@
     interface Props {
         plugin: DiffZipBackupPlugin;
         toc: FileInfos;
+        fullBackups?: FullBackupRun[];
         onApply: (_selectedRevisions: Record<string, number>, _mode: RestoreMode, _prefix: string) => Promise<void>;
+        onApplyFullBackup?: (_id: string, _prefix: string) => Promise<void>;
         onCancel: () => void;
     }
 
-    let { toc, onApply, onCancel }: Props = $props();
+    let { toc, onApply, onCancel, fullBackups = [], onApplyFullBackup }: Props = $props();
 
     // svelte-ignore state_referenced_locally
     let rows = $state<Row[]>(
@@ -52,6 +55,7 @@
     let mode = $state<RestoreMode>("new");
     let prefix = $state("");
     let restorePoint = $state(0);
+    let selectedFullBackupId = $state("");
 
     let searchTimeoutId: number | undefined = undefined;
     function handleSearchInput(e: Event) {
@@ -318,6 +322,10 @@
         }
     }
 
+    function formatFullBackupTime(backup: FullBackupRun) {
+        return formatDate(new Date(backup.processedAt).toISOString()) + " (" + backup.id.slice(-8) + ")";
+    }
+
     async function applyRestore() {
         const selected = Object.fromEntries(
             rows.filter((r) => r.selected !== 0).map((r) => [r.filename, r.selected] as const)
@@ -325,6 +333,19 @@
         applying = true;
         try {
             await onApply(selected, mode, prefix);
+        } finally {
+            applying = false;
+        }
+    }
+
+    async function applyFullBackup() {
+        if (!selectedFullBackupId || !onApplyFullBackup) {
+            return;
+        }
+
+        applying = true;
+        try {
+            await onApplyFullBackup(selectedFullBackupId, prefix);
         } finally {
             applying = false;
         }
@@ -436,6 +457,26 @@
         <button onclick={expandAll}>Expand All</button>
         <button onclick={collapseAll}>Collapse All</button>
     </div>
+
+    {#if fullBackups.length > 0}
+        <div class="diffzip-sync-controls diffzip-restore-options">
+            <label>
+                Full backup
+                <select bind:value={selectedFullBackupId}>
+                    <option value="">Select a full backup</option>
+                    {#each fullBackups as backup (backup.id)}
+                        <option value={backup.id}>{formatFullBackupTime(backup)}</option>
+                    {/each}
+                </select>
+            </label>
+            <button
+                onclick={applyFullBackup}
+                disabled={applying || !selectedFullBackupId || !onApplyFullBackup}
+            >
+                Restore Full Backup
+            </button>
+        </div>
+    {/if}
 
     <div class="diffzip-sync-controls diffzip-restore-options">
         <label>
