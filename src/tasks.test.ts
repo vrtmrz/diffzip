@@ -257,6 +257,40 @@ Deno.test("detectChangedFiles: file in TOC but missing from vault yields TocUpda
     assertEquals(update.filename, "gone.md", "filename");
 });
 
+Deno.test("detectChangedFiles: checks the catalogue in order while limiting progress updates", async () => {
+    const paths = Array.from({ length: 1000 }, (_, index) => `file-${index}.md`);
+    const missingPath = paths[410];
+    const alreadyDeleted = paths[419];
+    const toc: FileInfos = Object.fromEntries(paths.map((path) => [path, {
+        ...tocEntry("stored-digest"), filename: path, missing: path === alreadyDeleted,
+    }]));
+    const checked: string[] = [];
+    const vault = makeVault({});
+    vault.isFileExists = async (path) => {
+        checked.push(path);
+        return path !== missingPath;
+    };
+    const updates: number[] = [];
+    const missingProgress: ProgressReporter = {
+        total: 0, note: "", isCancelled: false,
+        get value() { return updates.at(-1) ?? 0; },
+        set value(count) { updates.push(count); },
+    };
+
+    const changes = await collect(detectChangedFiles(
+        false, false, missingProgress, mockProgress(), () => {},
+        toc, [], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+    ));
+
+    assertEquals(checked, paths.filter((path) => path !== alreadyDeleted), "existing entries must be checked in order");
+    assertEquals(changes, [{ kind: "missing", filename: missingPath, modifiedTime: today.getTime() }],
+        "only the newly absent file should be marked missing");
+    assertEquals(missingProgress.total, paths.length, "all catalogue entries contribute to the total");
+    assertEquals(updates[0], 1, "progress should be visible at the first entry");
+    assertEquals(updates.at(-1), paths.length, "completion should report the exact entry count");
+    assert(updates.length <= 101, `expected at most 101 progress updates, saw ${updates.length}`);
+});
+
 Deno.test("detectChangedFiles: skipDeleted=true suppresses TocUpdate for missing file", async () => {
     const toc: FileInfos = { "gone.md": { ...tocEntry("some-digest"), filename: "gone.md" } };
     const vault = makeVault({});

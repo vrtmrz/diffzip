@@ -49,19 +49,24 @@ export async function* detectChangedFiles(
     mode: "differential" | "full" = "differential"
 ): AsyncGenerator<PrepFile | TocUpdate, void, void> {
     // ── Phase 1: detect missing files ────────────────────────────────
-    missingFileProgress.total = mode === "full" ? 0 : Object.keys(toc).length;
-    if (mode === "differential") {
-        for (const [filename, fileInfo] of Object.entries(toc)) {
-            throwIfCancelled();
-            try {
-                if (fileInfo.missing) continue;
-                if (!(await vaultAccess.isFileExists(vaultAccess.normalizePath(filename)))) {
-                    if (skipDeleted) continue;
-                    log(`File ${filename} is missing`);
-                    yield { kind: "missing", filename, modifiedTime: today.getTime() };
-                }
-            } finally {
-                missingFileProgress.value++;
+    const catalogueEntries = mode === "differential" ? Object.entries(toc) : [];
+    missingFileProgress.total = catalogueEntries.length;
+    // Each progress update measures the layout. Report roughly once per percentage point.
+    const progressStep = Math.max(1, Math.ceil(catalogueEntries.length / 100));
+    let checkedEntries = 0;
+    for (const [filename, fileInfo] of catalogueEntries) {
+        throwIfCancelled();
+        try {
+            if (fileInfo.missing) continue;
+            if (!(await vaultAccess.isFileExists(vaultAccess.normalizePath(filename)))) {
+                if (skipDeleted) continue;
+                log(`File ${filename} is missing`);
+                yield { kind: "missing", filename, modifiedTime: today.getTime() };
+            }
+        } finally {
+            checkedEntries++;
+            if (checkedEntries === 1 || checkedEntries === catalogueEntries.length || checkedEntries % progressStep === 0) {
+                missingFileProgress.value = checkedEntries;
             }
         }
     }

@@ -129,7 +129,18 @@ async function main(): Promise<void> {
                         "The standard handler should reopen both ZIPs published by the initial custom-handler backup");
 
                     await vault.adapter.write("changed.md", "version two");
-                    await plugin.createFullBackup();
+                    const originalBackupUi = plugin.ui;
+                    try {
+                        plugin.ui = { ...originalBackupUi, confirmAction: async () => "cancel" };
+                        await plugin.createFullBackup();
+                        const afterCancel = await catalogue();
+                        check(JSON.stringify(afterCancel.toc) === JSON.stringify(staleUpdate.toc),
+                            "Cancelling a full backup should preserve the published catalogue");
+                        plugin.ui = { ...originalBackupUi, confirmAction: async () => "create" };
+                        await plugin.createFullBackup();
+                    } finally {
+                        plugin.ui = originalBackupUi;
+                    }
                     await expectS3Error(staleUpdate.publish({}), 412, "PreconditionFailed");
                     const { toc } = await catalogue();
                     const changed = toc["changed.md"]?.history.find(({ fullBackupId }) => fullBackupId);

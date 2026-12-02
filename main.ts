@@ -441,6 +441,16 @@ export default class DiffZipBackupPlugin extends Plugin {
     }
 
     async createFullBackup() {
+        const action = await this.ui.confirmAction({
+            title: "Create a full backup?",
+            message: "This includes unchanged files.",
+            actions: ["create", "cancel"],
+            labels: { create: "Create full backup", cancel: "Cancel" },
+            defaultAction: "cancel",
+        }, "create-full-backup");
+        if (action !== "create") {
+            return;
+        }
         return await this.runWhileAwake("full-backup", () =>
             this.createZipWithoutWakeLock(true, false, false, "full")
         );
