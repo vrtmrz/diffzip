@@ -1,5 +1,6 @@
 import { normalizePath, type DataAdapter, type Stat } from "obsidian";
 import { StorageAccessor } from "./StorageAccessor.ts";
+import { readTOCFile, replaceTOCFile, withTOCFileLock, type TOCFileSystem } from "./TOCFileSystem.ts";
 import { FileType, StorageAccessorTypes } from "./storage-accessor-types.ts";
 import {
     readRecoverableVaultTOC,
@@ -8,42 +9,32 @@ import {
 } from "./VaultTOCJournal.ts";
 import { toArrayBuffer } from "../util.ts";
 
-type NativeFileHandle = {
-    writeFile: (data: Uint8Array<ArrayBuffer>) => Promise<unknown>;
-    close: () => Promise<unknown>;
-};
-
-type NativeFileSystemPromises = {
-    open: (path: string, flags: string) => Promise<NativeFileHandle>;
-    rename: (oldPath: string, newPath: string) => Promise<unknown>;
-    rm: (path: string, options: { force: true }) => Promise<unknown>;
-};
-
-type NativeVaultFileSystem = {
-    getFullPath: (path: string) => string;
-    fsPromises: NativeFileSystemPromises;
+type NativeTOCFile = {
+    path: string;
+    fs: TOCFileSystem;
 };
 
 const pathWriteQueues = new WeakMap<object, Map<string, Promise<void>>>();
 
-function getNativeFileSystem(adapter: DataAdapter): NativeVaultFileSystem | null {
+function getNativeTOCFile(adapter: DataAdapter, path: string): NativeTOCFile | null {
     const candidate = adapter as unknown as {
         getFullPath?: (path: string) => string;
-        fsPromises?: NativeFileSystemPromises;
+        fsPromises?: TOCFileSystem;
     };
     const fsPromises = candidate.fsPromises;
     if (
         typeof candidate.getFullPath !== "function" ||
         !fsPromises ||
         typeof fsPromises.open !== "function" ||
+        typeof fsPromises.readFile !== "function" ||
         typeof fsPromises.rename !== "function" ||
         typeof fsPromises.rm !== "function"
     ) {
         return null;
     }
     return {
-        getFullPath: candidate.getFullPath.bind(adapter),
-        fsPromises,
+        path: candidate.getFullPath(path),
+        fs: fsPromises,
     };
 }
 
@@ -140,44 +131,56 @@ export class DirectVault extends StorageAccessor {
 
     override async writeVersionedTOC(path: string, data: ArrayBuffer, revision: string | null): Promise<void> {
         const adapter = this.app.vault.adapter;
-
         await withSerializedPathWrite(adapter, path, async () => {
             await this.ensureDirectory(path);
-            await settleVaultTOCJournal(adapter, path);
+            const native = getNativeTOCFile(adapter, path);
+            const publish = () => this.publishTOC(adapter, path, data, revision, native);
+            if (native) {
+                await withTOCFileLock(native.fs, native.path, publish);
+            } else {
+                await publish();
+            }
+        });
+    }
 
-            const currentStored = await readRecoverableVaultTOC(adapter, path);
-            const currentRevision = currentStored === null
-                ? null
-                : await this.revisionForStoredBinary(new Uint8Array(currentStored));
-            if (currentRevision !== revision) {
+    private async publishTOC(
+        adapter: DataAdapter,
+        path: string,
+        data: ArrayBuffer,
+        revision: string | null,
+        native: NativeTOCFile | null,
+    ): Promise<void> {
+        await settleVaultTOCJournal(adapter, path);
+        let current: Uint8Array<ArrayBufferLike> | null;
+        if (native) {
+            current = await readTOCFile(native.fs, native.path);
+        } else {
+            const bytes = await readRecoverableVaultTOC(adapter, path);
+            current = bytes === null ? null : new Uint8Array(bytes);
+        }
+        await this.verifyTOCRevision(current, revision);
+
+        const stored = await this.encodeBinaryForStorage(data);
+        if (current === null) {
+            await this.createMissingTOC(adapter, path, stored);
+            return;
+        }
+        if (native) {
+            await replaceTOCFile(native.fs, native.path, stored);
+            return;
+        }
+        if (!this.isLocal && this.settings.passphraseOfZip) {
+            await replaceVaultTOCWithJournal(adapter, path, stored);
+            return;
+        }
+
+        const previousText = decodeVaultText(current);
+        const nextText = decodeVaultText(new Uint8Array(stored));
+        await adapter.process(path, (currentText) => {
+            if (currentText !== previousText) {
                 throw new Error("The TOC changed after it was read. Re-read it before publishing a new version.");
             }
-
-            const stored = await this.encodeBinaryForStorage(data);
-            if (currentStored === null) {
-                await this.createMissingTOC(adapter, path, stored);
-                return;
-            }
-
-            const nativeFileSystem = getNativeFileSystem(adapter);
-            if (nativeFileSystem) {
-                await this.replaceExistingTOCWithNativeRename(nativeFileSystem, path, stored);
-                return;
-            }
-
-            if (!this.isLocal && this.settings.passphraseOfZip) {
-                await replaceVaultTOCWithJournal(adapter, path, stored);
-                return;
-            }
-
-            const previousText = decodeVaultText(new Uint8Array(currentStored));
-            const nextText = decodeVaultText(new Uint8Array(stored));
-            await adapter.process(path, (currentText) => {
-                if (currentText !== previousText) {
-                    throw new Error("The TOC changed after it was read. Re-read it before publishing a new version.");
-                }
-                return nextText;
-            });
+            return nextText;
         });
     }
 
@@ -195,43 +198,6 @@ export class DirectVault extends StorageAccessor {
                     await adapter.remove(temporaryPath);
                 } catch {
                     // Keep the original publication error if staged-file cleanup also fails.
-                }
-            }
-        }
-    }
-
-    private async replaceExistingTOCWithNativeRename(
-        nativeFileSystem: NativeVaultFileSystem,
-        path: string,
-        data: ArrayBuffer,
-    ): Promise<void> {
-        const { fsPromises } = nativeFileSystem;
-        const temporaryPath = path + ".diffzip-" + crypto.randomUUID() + ".tmp";
-        const fullTemporaryPath = nativeFileSystem.getFullPath(temporaryPath);
-        const fullTargetPath = nativeFileSystem.getFullPath(path);
-        let fileHandle: NativeFileHandle | undefined;
-        let temporaryMayExist = false;
-        try {
-            fileHandle = await fsPromises.open(fullTemporaryPath, "wx");
-            temporaryMayExist = true;
-            await fileHandle.writeFile(new Uint8Array(data));
-            await fileHandle.close();
-            fileHandle = undefined;
-            await fsPromises.rename(fullTemporaryPath, fullTargetPath);
-            temporaryMayExist = false;
-        } finally {
-            if (fileHandle) {
-                try {
-                    await fileHandle.close();
-                } catch {
-                    // Preserve the original publication error.
-                }
-            }
-            if (temporaryMayExist) {
-                try {
-                    await fsPromises.rm(fullTemporaryPath, { force: true });
-                } catch {
-                    // Preserve the original publication error.
                 }
             }
         }

@@ -1,5 +1,5 @@
 import { Archiver } from "./Archive.ts";
-import { chooseEmbeddedCatalogueName } from "./BackupCatalogue.ts";
+import { chooseEmbeddedCatalogueName, encodeCatalogue } from "./BackupCatalogue.ts";
 /** Minimal progress-reporting interface used by the generator functions. */
 export interface ProgressReporter {
     total: number;
@@ -201,8 +201,7 @@ export async function* packBatches(
                 const history = nextToc[update.filename].history;
                 const appendedHistory = history[history.length - 1];
                 if (appendedHistory?.zipName === zipName && appendedHistory.processed === processedAt) {
-                    const fullHistoryEntry = appendedHistory as typeof appendedHistory & { fullBackupId?: string };
-                    fullHistoryEntry.fullBackupId = fullBackupId;
+                    appendedHistory.fullBackupId = fullBackupId;
                 }
             }
         }
@@ -230,9 +229,7 @@ export async function* packBatches(
         }
         throwIfCancelled();
         const embeddedCatalogueName = chooseEmbeddedCatalogueName(files.map((file) => file.filename));
-        const fence = String.fromCharCode(96).repeat(3);
-        const catalogueText = fence + "\n" + stringifyYaml(nextToc) + "\n" + fence + "\n";
-        zip.addTextFile(catalogueText, embeddedCatalogueName, { mtime: Date.now() });
+        zip.addFile(new Uint8Array(encodeCatalogue(nextToc, stringifyYaml)), embeddedCatalogueName, { mtime: Date.now() });
         throwIfCancelled();
         const buf = await zip.finalize();
 

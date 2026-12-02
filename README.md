@@ -100,7 +100,9 @@ DiffZip updates the catalogue in order after each ZIP is saved. If another devic
 
 Use `Sync Remote Backup and Keep Both` to run sync directly with a progress dialogue. DiffZip remembers the contents last confirmed on both sides for this destination. It synchronises changes made on one side, keeps both versions if both have diverged or there is no common version to compare, and lists deletions for review. The final status shows the paths of any conflict copies.
 
-Both sync commands require an S3-compatible bucket or `Anywhere (Desktop only)`. The S3 service needs to support conditional object writes. Use the updated DiffZip version on each device before running backups or sync concurrently against the same catalogue. Inside-vault destinations support `Create Differential Backup`, `Create Full Backup`, and `Restore from Backup`.
+Both sync commands require an S3-compatible bucket or `Anywhere (Desktop only)`. The S3 service needs to support conditional object writes. Use the updated DiffZip version on each device before running backups or sync concurrently against the same catalogue.
+
+Inside-vault destinations support `Create Differential Backup`, `Create Full Backup`, and `Restore from Backup`. On desktop, writers that share the same filesystem catalogue use a lock beside `backupinfo.md`. If a writer stops and leaves a `backupinfo.md.diffzip-lock` file, remove it only after confirming that no writer is still active. For separately replicated Vault folders, use a single backup writer or a shared S3 destination.
 
 ### Legacy commands
 Older direct commands, such as only-new backup, non-destructive backup, previous restore behaviour, and vault-wide restore commands, are hidden by default.
@@ -162,6 +164,8 @@ Legacy command meanings:
 | Bucket                  | The name of the S3 bucket.                                                            |
 | Use Custom HTTP Handler | Use a custom HTTP handler for S3. This is useful for mobile devices services.         |
 | Backup folder           | The folder which backups are stored. We can choose only the folder inside the bucket. |
+
+When using the standard HTTP handler, expose the `ETag` response header in the bucket's CORS settings and allow the `If-Match` and `If-None-Match` request headers. DiffZip uses them to detect when another writer has changed the catalogue.
 
 #### Test and Initialise
 - `Test`: Test the connection to the S3 bucket.

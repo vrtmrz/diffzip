@@ -102,7 +102,10 @@ export class S3Bucket extends StorageAccessor {
         }
 
         if (typeof result.ETag !== "string" || result.ETag.length === 0) {
-            throw new Error("S3 did not return an ETag for the TOC at " + path);
+            throw new Error(
+                `S3 did not return an ETag for the TOC at ${path}. ` +
+                "Check that the service returns ETag and that the bucket's CORS configuration exposes it for the standard HTTP handler.",
+            );
         }
         if (!result.Body) {
             throw new Error("S3 returned no body for the TOC at " + path);

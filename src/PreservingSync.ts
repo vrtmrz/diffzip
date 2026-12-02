@@ -413,12 +413,18 @@ async function assertCurrentLocal(io: PreservingSyncIO, path: string, expectedDi
     return current.data;
 }
 
-export async function executePreservingSync(
-    plan: PreservingSyncPlan,
+type PreparedConflictCopy = {
+    originalPath: string;
+    copy: PushVersion;
+    needsPush: boolean;
+};
+
+async function validateAndPull(
+    plan: Pick<PreservingSyncPlan, "same" | "pushes" | "pulls" | "conflicts">,
     remote: TocMap,
     io: PreservingSyncIO,
     options?: ExecutePreservingSyncOptions
-): Promise<PreservingSyncResult> {
+): Promise<{ common: Map<string, string>; pulled: string[] }> {
     const localRequirements = new Map<string, string | null>();
     const requireLocal = (path: string, digest: string | null) => {
         if (localRequirements.has(path) && localRequirements.get(path) !== digest) {
@@ -498,7 +504,22 @@ export async function executePreservingSync(
         common.set(item.path, item.digest);
     }
 
-    const conflictCopies: { originalPath: string; copy: PushVersion; needsPush: boolean }[] = [];
+    return { common, pulled };
+}
+
+async function prepareCopiesAndPush(
+    plan: Pick<PreservingSyncPlan, "pushes" | "conflicts">,
+    remote: TocMap,
+    io: PreservingSyncIO,
+    options: ExecutePreservingSyncOptions | undefined,
+    common: Map<string, string>
+): Promise<{
+    conflictCopies: PreparedConflictCopy[];
+    copyPaths: string[];
+    pushVersions: PushVersion[];
+    pushed: string[];
+}> {
+    const conflictCopies: PreparedConflictCopy[] = [];
     const copyPaths: string[] = [];
     const copyPathSet = new Set<string>();
     for (const item of plan.conflicts) {
@@ -557,7 +578,18 @@ export async function executePreservingSync(
         }
     }
 
-    for (const item of plan.conflicts) {
+    return { conflictCopies, copyPaths, pushVersions, pushed };
+}
+
+async function verifyCopiesAndReplaceOriginals(
+    conflicts: readonly ConflictVersion[],
+    conflictCopies: readonly PreparedConflictCopy[],
+    remote: TocMap,
+    io: PreservingSyncIO,
+    options: ExecutePreservingSyncOptions | undefined,
+    common: Map<string, string>
+): Promise<void> {
+    for (const item of conflicts) {
         abortIfNeeded(options?.signal);
         assertPlannedRemote(remote, item.path, item.remote);
         const data = await readVerifiedRemote(item.path, item.remote, io, options);
@@ -577,6 +609,24 @@ export async function executePreservingSync(
         }
         common.set(item.path, item.remote.digest);
     }
+}
+
+export async function executePreservingSync(
+    plan: PreservingSyncPlan,
+    remote: TocMap,
+    io: PreservingSyncIO,
+    options?: ExecutePreservingSyncOptions
+): Promise<PreservingSyncResult> {
+    const { common, pulled } = await validateAndPull(plan, remote, io, options);
+    const { conflictCopies, copyPaths, pushVersions, pushed } = await prepareCopiesAndPush(
+        plan,
+        remote,
+        io,
+        options,
+        common
+    );
+    await verifyCopiesAndReplaceOriginals(plan.conflicts, conflictCopies, remote, io, options, common);
+
     for (const version of pushVersions) {
         await assertCurrentLocal(io, version.path, version.digest);
     }

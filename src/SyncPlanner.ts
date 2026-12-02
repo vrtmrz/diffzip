@@ -1,3 +1,5 @@
+import type { FileInfo, FileInfos } from "./types.ts";
+
 export type SyncOperation =
     | "Add"
     | "Updated"
@@ -102,24 +104,9 @@ export function planSendBatches(
     return { batches, oversizedFiles };
 }
 
-export type TocHistory = {
-    zipName: string;
-    modified: string;
-    missing?: boolean;
-    processed?: number;
-    digest: string;
-};
-
-export type TocEntry = {
-    filename: string;
-    digest: string;
-    history: TocHistory[];
-    mtime: number;
-    processed?: number;
-    missing?: boolean;
-};
-
-export type TocMap = Record<string, TocEntry>;
+export type TocHistory = FileInfo["history"][number];
+export type TocEntry = FileInfo;
+export type TocMap = FileInfos;
 
 export type TocUpdate =
     | {

@@ -16,6 +16,7 @@ function arrayBuffer(text: string): ArrayBuffer {
 
 type MemoryAdapterOptions = {
     beforeProcess?: () => Promise<void>;
+    beforeNativeRename?: () => Promise<void>;
     statError?: Error;
     readError?: Error;
     nativeFileSystem?: boolean;
@@ -26,8 +27,8 @@ type MemoryAdapterOptions = {
 function createStorage(
     passphraseOfZip = "",
     options: MemoryAdapterOptions = {},
+    files = new Map<string, Uint8Array<ArrayBuffer>>(),
 ): { storage: DirectVault; adapter: Record<string, unknown>; files: Map<string, Uint8Array<ArrayBuffer>> } {
-    const files = new Map<string, Uint8Array<ArrayBuffer>>();
     const adapter = {
         mkdir: async (_path: string) => undefined,
         exists: async (path: string) => files.has(path),
@@ -72,17 +73,28 @@ function createStorage(
             fsPromises: {
                 open: async (path: string, flags: string) => {
                     const relativePath = path.slice("/vault/".length);
-                    if (flags === "wx" && files.has(relativePath)) throw new Error("file exists");
+                    if (flags === "wx" && files.has(relativePath)) {
+                        throw Object.assign(new Error("file exists"), { code: "EEXIST" });
+                    }
                     files.set(relativePath, new Uint8Array());
                     return {
-                        writeFile: async (data: Uint8Array<ArrayBuffer>) => {
-                            files.set(relativePath, new Uint8Array(data));
+                        writeFile: async (data: string | Uint8Array<ArrayBuffer>) => {
+                            const bytes = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+                            files.set(relativePath, bytes);
                         },
                         close: async () => undefined,
                     };
                 },
+                readFile: async (path: string) => {
+                    const bytes = files.get(path.slice("/vault/".length));
+                    if (!bytes) {
+                        throw Object.assign(new Error("missing file"), { code: "ENOENT" });
+                    }
+                    return new Uint8Array(bytes);
+                },
                 rename: async (oldPath: string, newPath: string) => {
                     options.nativeRenameCalls?.push([oldPath, newPath]);
+                    await options.beforeNativeRename?.();
                     if (options.failNativeRename) throw new Error("native rename failed");
                     const oldRelativePath = oldPath.slice("/vault/".length);
                     const newRelativePath = newPath.slice("/vault/".length);
@@ -184,14 +196,14 @@ describe("DirectVault versioned TOC storage", () => {
     it("keeps the live TOC and cleans the stage after native rename failure", async () => {
         const options: MemoryAdapterOptions = {
             nativeFileSystem: true,
-            failNativeRename: true,
-            nativeRenameCalls: [],
         };
         const { storage, files } = createStorage("", options);
         await storage.writeVersionedTOC("toc.json", arrayBuffer("initial"), null);
         const observed = await storage.readVersionedTOC("toc.json");
         expect(observed.revision).not.toBeNull();
         const before = [...files.get("toc.json")!];
+        options.failNativeRename = true;
+        options.nativeRenameCalls = [];
 
         await expect(storage.writeVersionedTOC("toc.json", arrayBuffer("new"), observed.revision)).rejects.toThrow(
             "native rename failed",
@@ -202,6 +214,40 @@ describe("DirectVault versioned TOC storage", () => {
         expect(options.nativeRenameCalls![0][0].slice(0, options.nativeRenameCalls![0][0].lastIndexOf("/"))).toBe(
             options.nativeRenameCalls![0][1].slice(0, options.nativeRenameCalls![0][1].lastIndexOf("/")),
         );
+    });
+
+    it("rejects a different desktop adapter updating the same physical TOC while publication is in progress", async () => {
+        const options: MemoryAdapterOptions = { nativeFileSystem: true };
+        const { storage, files } = createStorage("", options);
+        const other = createStorage("", { nativeFileSystem: true }, files).storage;
+        const path = "toc.json";
+        await storage.writeVersionedTOC(path, arrayBuffer("initial"), null);
+        const { revision } = await other.readVersionedTOC(path);
+        expect(revision).not.toBeNull();
+
+        let signalRename = () => {};
+        let allowRename = () => {};
+        const renameStarted = new Promise<void>((resolve) => { signalRename = resolve; });
+        const renameGate = new Promise<void>((resolve) => { allowRename = resolve; });
+        options.beforeNativeRename = async () => {
+            signalRename();
+            await renameGate;
+        };
+        const publishing = storage.writeVersionedTOC(path, arrayBuffer("published history"), revision);
+        try {
+            await Promise.race([renameStarted, publishing]);
+            await expect(other.writeVersionedTOC(path, arrayBuffer("racing history"), revision))
+                .rejects.toThrow("existing lock file");
+        } finally {
+            allowRename();
+            await publishing;
+        }
+
+        await expect(other.writeVersionedTOC(path, arrayBuffer("stale history"), revision))
+            .rejects.toThrow("changed after it was read");
+        const saved = await other.readVersionedTOC(path);
+        expect(new TextDecoder().decode(saved.content ?? undefined)).toBe("published history");
+        expect([...files.keys()]).toEqual([path]);
     });
 });
 

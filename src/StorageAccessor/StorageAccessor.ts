@@ -69,6 +69,13 @@ export abstract class StorageAccessor {
         return "sha256:" + await computeDigest(bytes);
     }
 
+    protected async verifyTOCRevision(stored: Uint8Array<ArrayBufferLike> | null, expected: string | null): Promise<void> {
+        const revision = stored === null ? null : await this.revisionForStoredBinary(stored);
+        if (revision !== expected) {
+            throw new Error("The TOC changed after it was read. Re-read it before publishing a new version.");
+        }
+    }
+
     async readBinary(path: string, preventUseCache = false): Promise<ArrayBuffer | false> {
         const encryptedData = await this._readBinary(path, preventUseCache);
         if (encryptedData === false) return false;
