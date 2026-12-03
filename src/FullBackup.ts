@@ -61,7 +61,7 @@ export function planFullRestore(toc: FileInfos, id: string): Map<string, string[
 export async function writeBackupBatches(
     batches: AsyncGenerator<ArchivedBatch, void, void>,
     writeZip: (batch: ArchivedBatch) => Promise<void>,
-    publishToc: (toc: FileInfos) => Promise<void>,
+    publishToc: (toc: FileInfos, totalFiles: number) => Promise<void>,
     publication: "per-batch" | "whole-run",
     onBatchWritten?: (batch: ArchivedBatch) => void
 ): Promise<{ totalBatches: number; totalFiles: number }> {
@@ -95,12 +95,12 @@ export async function writeBackupBatches(
             onBatchWritten?.(batch);
 
             if (publication === "per-batch") {
-                await publishToc(batch.nextToc);
+                await publishToc(batch.nextToc, totalFiles);
             }
         }
 
         if (publication === "whole-run" && finalToc) {
-            await publishToc(finalToc);
+            await publishToc(finalToc, totalFiles);
         }
 
         return { totalBatches, totalFiles };

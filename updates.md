@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- The progress bar now advances as DiffZip checks vault files in both sync workflows. Sync without file selection shows the number of files pulled and displays activity during the push.
+- The progress bar now advances as DiffZip checks vault files in both sync workflows. Sync without file selection shows completed and total file counts while verifying, pulling, and pushing. The push count advances when the backup catalogue includes the new ZIP.
 
 ### Improved
 

@@ -34,7 +34,7 @@ import { readBackupArchive, readBackupMember } from "./src/BackupArchive.ts";
 import { createArchiveWorker } from "./src/ArchiveWorkerClient.ts";
 import archiveWorkerSource from "diffzip:archive-worker";
 import { checkSyncCancellation, createSyncVault, isVaultFilePath } from "./src/SyncVault.ts";
-import { executeSend, PartialSendError, type SendItem } from "./src/SyncEngine.ts";
+import { executeSend, PartialSendError, type SendItem, type SendProgress } from "./src/SyncEngine.ts";
 import {
     executePreservingSync, planPreservingSync,
     type PreservingSyncPlan, type PreservingSyncProgress, type PreservingSyncRemoteDeletion, type SyncVersion,
@@ -50,12 +50,13 @@ export type BackupSession = { target: BackupTarget; catalogue: BackupCatalogue }
 
 const preservingSyncProgressTitles = {
     verify: "Verifying files",
-    "read-local": "Verifying files",
-    "read-remote": "Checking backup files",
-    copy: "Saving conflict copies",
+    pull: "Pull",
+    copy: "Preparing conflict copies",
+    "verify-push": "Verifying files to push",
     push: "Push",
     replace: "Applying remote files",
-} satisfies Record<Exclude<PreservingSyncProgress["stage"], "pull" | "complete">, string>;
+    "verify-published": "Verifying published files",
+} satisfies Record<PreservingSyncProgress["stage"], string>;
 
 function syncDestinationKey({ storage, folder }: BackupTarget): string {
     return JSON.stringify(storage.type === StorageAccessorTypes.S3
@@ -246,7 +247,7 @@ export default class DiffZipBackupPlugin extends Plugin {
     async sendSyncFiles(
         items: readonly SendItem[],
         session: BackupSession,
-        progress?: (note: string) => void,
+        progress?: SendProgress,
         signal?: AbortSignal,
         vault = this.vaultAccess,
     ) {
@@ -295,18 +296,17 @@ export default class DiffZipBackupPlugin extends Plugin {
         session: BackupSession,
         onProgress?: (event: PreservingSyncProgress) => void,
         signal?: AbortSignal,
-        onPushProgress?: (note: string) => void,
     ) {
         const { target, catalogue } = session;
         const vault = this.vaultAccess;
         return await executePreservingSync(plan, catalogue.toc, {
             ...createSyncVault(this.app, vault),
             readRemote: (path, archive) => readBackupMember(target.storage, target.folder, archive, path),
-            push: async (versions) => {
+            push: async (versions, reportProgress) => {
                 await this.sendSyncFiles(
                     versions.map(({ path, digest }) => ({ filename: path, expectedDigest: digest })),
                     session,
-                    onPushProgress,
+                    reportProgress,
                     signal,
                     vault,
                 );
@@ -389,30 +389,25 @@ export default class DiffZipBackupPlugin extends Plugin {
                     progress.note = path;
                     progress.value = completed;
                 }, controller.signal);
-                progress.indeterminate = true;
-                progress.note = "";
                 const plan = planPreservingSync(local, session.catalogue.toc, common, include);
                 const result = await this.runPreservingPlan(plan, session, (event) => {
-                    if (event.stage === "complete") {
-                        return;
-                    }
-                    if (event.stage === "pull") {
-                        progress.title = "Pull";
+                    const title = preservingSyncProgressTitles[event.stage];
+                    if (progress.title !== title) {
+                        progress.title = title;
                         progress.total = event.total;
-                        progress.value = event.completed;
                         progress.indeterminate = false;
-                    } else {
-                        progress.indeterminate = true;
-                        progress.title = preservingSyncProgressTitles[event.stage];
                     }
-                    progress.note = event.path ?? "";
-                    if (event.stage === "copy") {
-                        copies.add(event.path);
+                    if (progress.value !== event.completed) {
+                        progress.value = event.completed;
                     }
-                }, controller.signal, (note) => {
-                    progress.title = "Push";
-                    progress.note = note;
-                });
+                    const note = event.note ?? "";
+                    if (progress.note !== note) {
+                        progress.note = note;
+                    }
+                    if (event.conflictCopy) {
+                        copies.add(event.conflictCopy);
+                    }
+                }, controller.signal);
                 for (const [path, digest] of result.common) {
                     common.set(path, digest);
                 }

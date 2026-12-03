@@ -325,9 +325,7 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
     const plan = planPreservingSync(await scanLocal(io), io.remote, new Map());
     const events: string[] = [];
     const result = await executePreservingSync(plan, io.remote, io, {
-        onProgress: (event) => events.push(
-            event.stage === "pull" ? `pull:${event.completed}/${event.total}` : event.stage
-        ),
+        onProgress: ({ stage, completed, total }) => events.push(`${stage}:${completed}/${total}`),
     });
 
     assertEquals(
@@ -354,9 +352,11 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
         "Pull progress should advance from zero to the verified file count"
     );
     assert(
-        events.indexOf("pull:1/1") < events.indexOf("push"),
+        events.indexOf("pull:1/1") < events.indexOf("push:0/1"),
         "Ordinary pulls should complete before pushes"
     );
+    assertEquals(events.at(-1), "verify-published:1/1", "The final check should finish after publication");
+    assert(events.includes("verify-push:1/1"), "Pre-push verification should count all files");
 });
 
 Deno.test("a failed pull stops before any push", async () => {
@@ -444,7 +444,19 @@ Deno.test("executor preserves a conflict copy across publish failure and retry",
 
     io.addLocal(conflictCopy, "local-version", localMtime);
     const retryPlan = planPreservingSync(await scanLocal(io), io.remote, common);
-    const result = await executePreservingSync(retryPlan, io.remote, io);
+    const conflictProgress: string[] = [];
+    const result = await executePreservingSync(retryPlan, io.remote, io, {
+        onProgress: ({ stage, completed, total }) => {
+            if (stage === "copy" || stage === "replace") {
+                conflictProgress.push(`${stage}:${completed}/${total}`);
+            }
+        },
+    });
+    assertEquals(
+        conflictProgress,
+        ["copy:0/1", "copy:1/1", "replace:0/1", "replace:1/1"],
+        "A reused conflict copy and the verified replacement each complete their own stage"
+    );
 
     assertEquals(
         textOf(io.local.get("note.md")!.data),
