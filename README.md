@@ -18,7 +18,7 @@ Contributor setup, tests, architecture notes, and local real-Obsidian workflows 
 
 ### Making backup
 1. Perform `Create Differential Backup` from the command palette.
-2. If anything changed, DiffZip writes `backupinfo.md` and one or more ZIP files in the `backup` folder.
+2. If anything changed, we will get `backupinfo.md` and one or more ZIP files in the `backup` folder.
    - `backup` folder can be configured in the settings dialogue.
 
 `Create Differential Backup` compares the current vault with `backupinfo.md` and writes a new ZIP only for changes.
@@ -30,9 +30,9 @@ It records:
 - files whose content digest changed
 - files that existed in the backup history but are now missing locally
 
-The ZIP includes a copy of the updated catalogue. If a file or folder in the ZIP already uses the name `backupinfo.md`, the embedded catalogue uses a name such as `diffzip-backupinfo-1.md`.
+The ZIP also contains a copy of the updated catalogue, so each backup can describe the state after that backup was created.
 If no files changed and no deletion records are needed, ZIP generation is skipped.
-ZIP file names include the time of the backup, a unique run identifier, and the batch number.
+ZIP file names include the time of the backup and the batch number.
 If `Max size of each output ZIP file` is configured, a large backup ZIP is split into numbered pieces.
 If ZIP encryption is configured, each written backup file is encrypted and must be decrypted with OpenSSL before using ordinary ZIP tools.
 
@@ -59,11 +59,8 @@ Backup behaviour summary:
 | `Only New` | Only new |
 | `Non-destructive` | Non-destructive only newer files |
 
-### Full backups
-
-Run `Create Full Backup` to save every file in the backup scope, including files that have not changed. DiffZip adds the completed run to the existing backup history once all of its ZIP files have been saved. The ZIPs from that run contain all files needed to restore it.
-
-In `Restore from Backup`, choose the run under `Full backup` and select `Restore Full Backup`. Use `Additional prefix` to restore the run into a separate folder. All files included in that run will be restored.
+To save every eligible file again and keep earlier versions, run `Take a Full Backup of This Vault`.
+For the confirmation and restore steps, see the [backup and restore guide](docs/backup-and-restore-guide.md).
 
 ### Restore files
 1. Perform `Restore from Backup` from the command palette.
@@ -88,21 +85,21 @@ The restore dialog shows backup history as a searchable file tree.
   The `Restore folder` setting is used by the legacy restore commands; the current revision selector uses this prefix field instead.
 
 ### Selective Sync (Lightweight Synchronisation)
-Choose `None`, `Fetch` to download a file, or `Send` to upload it. `Keep Both` saves your local edit under a dated name before restoring the remote version at the original path. DiffZip uploads the dated copy so that other devices can access both versions.
+We can decide action per file as `None`, `Fetch` (take remote to local), `Send` (treat current local as source and create new backup entries), or `Keep Both` (save a dated copy of the local edit).
 `Fetch` is executed first, then `Send` is executed. If any fetch operation fails, send phase is stopped to keep consistency.
 
 When send is selected, files are grouped into multiple ZIPs while respecting both limits (`Max files in a single ZIP` and `Max total source size in a single ZIP in MB`).
-DiffZip updates the catalogue in order after each ZIP is saved. If another device updates the catalogue during the run, open sync again to plan from the current catalogue.
+The TOC is updated sequentially per committed ZIP.
 
 1. Perform `Sync Remote Backup` from the command palette.
-2. Select an action for each file, or use `Sync and Keep Both` to keep a separate copy for each row marked as a conflict.
+2. Select an action for each file.
 3. Perform `Apply` to run the selected sync operations.
 
-Use `Sync Remote Backup and Keep Both` to run sync directly with a progress dialogue. DiffZip remembers the contents last confirmed on both sides for this destination. It synchronises changes made on one side, keeps both versions if both have diverged or there is no common version to compare, and lists deletions for review. The final status shows the paths of any conflict copies.
+For sync with a progress dialogue, use `Sync Remote Backup and Keep Both`.
+For both workflows and screenshots, see the [lightweight synchronisation guide](docs/lightweight-sync-guide.md).
 
-Both sync commands require an S3-compatible bucket or `Anywhere (Desktop only)`. The S3 service needs to support conditional object writes. Use the updated DiffZip version on each device before running backups or sync concurrently against the same catalogue.
-
-Inside-vault destinations support `Create Differential Backup`, `Create Full Backup`, and `Restore from Backup`. On desktop, writers that share the same filesystem catalogue use a lock beside `backupinfo.md`. If a writer stops and leaves a `backupinfo.md.diffzip-lock` file, remove it only after confirming that no writer is still active. For separately replicated Vault folders, use a single backup writer or a shared S3 destination.
+Both sync commands require an S3-compatible bucket or `Anywhere (Desktop only)`.
+For regular inside-vault backups, use `Create Differential Backup`, `Take a Full Backup of This Vault`, or `Restore from Backup`.
 
 ### Legacy commands
 Older direct commands, such as only-new backup, non-destructive backup, previous restore behaviour, and vault-wide restore commands, are hidden by default.
@@ -165,7 +162,7 @@ Legacy command meanings:
 | Use Custom HTTP Handler | Use a custom HTTP handler for S3. This is useful for mobile devices services.         |
 | Backup folder           | The folder which backups are stored. We can choose only the folder inside the bucket. |
 
-When using the standard HTTP handler, expose the `ETag` response header in the bucket's CORS settings and allow the `If-Match` and `If-None-Match` request headers. DiffZip uses them to detect when another writer has changed the catalogue.
+For the headers your S3 service needs to support, see [S3 setup for backup and sync](docs/backup-and-restore-guide.md#using-an-s3-compatible-bucket).
 
 #### Test and Initialise
 - `Test`: Test the connection to the S3 bucket.
@@ -174,7 +171,7 @@ When using the standard HTTP handler, expose the `ETag` response header in the b
 ## Misc
 
 ### Reset Backup Information
-Reset clears the catalogue that DiffZip uses to find earlier versions. Use `Create Full Backup` to save every eligible file and retain the history.
+Reset clears the catalogue that DiffZip uses to find earlier versions. Use `Take a Full Backup of This Vault` to save every eligible file and retain the history.
 
 ### Tools
 Here are some tools to manage settings among your devices.
@@ -197,7 +194,7 @@ If you configure the passphrase, the ZIP file will be encrypted by AES-256-CBC w
 
 ## What is `backupinfo.md`?
 
-This Markdown file stores the file catalogue as YAML. Each ZIP includes a copy of the catalogue.
+This markdown file contains a list of file information. The list is stored as YAML. Each ZIP also contains a copy of the catalogue.
 For the sake of simplicity, suppose we have three files, make a backup, change one of the files and make another backup.
 
 Then we get the following.
