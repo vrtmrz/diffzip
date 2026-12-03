@@ -17,6 +17,8 @@
 
 ### Improved
 
+- The automatic sync result lists files by name and groups confirmed remote deletions separately. Use `Apply Remote Deletions` to confirm deleting the listed local files whose contents still match the last shared version.
+
 - Backup preparation can continue while the preceding ZIP is saved, and progress updates during file checks.
 - Restoring files skips the active local backup catalogue when it would otherwise be overwritten. On S3-compatible storage, conditional writes protect the catalogue from stale updates.
 - Updated dependencies and added guides for [backup and restore](docs/backup-and-restore-guide.md) and [lightweight synchronisation](docs/lightweight-sync-guide.md).

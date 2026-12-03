@@ -37,8 +37,9 @@ import { checkSyncCancellation, createSyncVault, isVaultFilePath } from "./src/S
 import { executeSend, PartialSendError, type SendItem } from "./src/SyncEngine.ts";
 import {
     executePreservingSync, planPreservingSync,
-    type PreservingSyncPlan, type PreservingSyncProgress, type SyncVersion,
+    type PreservingSyncPlan, type PreservingSyncProgress, type PreservingSyncRemoteDeletion, type SyncVersion,
 } from "./src/PreservingSync.ts";
+import { applyRemoteSyncDeletions, confirmRemoteDeletions, createSyncDeletionReview } from "./src/SyncRemoteDeletions.ts";
 import { delay } from "octagonal-wheels/promises";
 import { createObsidianUi, type UiInteractions } from "@vrtmrz/obsidian-plugin-kit/ui";
 import { confirmRestore } from "./src/restoreConfirmation.ts";
@@ -46,6 +47,12 @@ import { createDiffZipWakeLock, runWithDiffZipWakeLock, type DiffZipWakeLockLabe
 
 type BackupTarget = { storage: StorageAccessor; folder: string };
 export type BackupSession = { target: BackupTarget; catalogue: BackupCatalogue };
+
+function syncDestinationKey({ storage, folder }: BackupTarget): string {
+    return JSON.stringify(storage.type === StorageAccessorTypes.S3
+        ? [storage.type, storage.settings.endPoint, storage.settings.bucket, storage.normalizePath(folder)]
+        : [storage.type, storage.normalizePath(folder)]);
+}
 
 function positiveMebibytes(value: number): number {
     return Number.isFinite(value) && value > 0 ? value * 1024 * 1024 : 0;
@@ -311,6 +318,34 @@ export default class DiffZipBackupPlugin extends Plugin {
         }
     }
 
+    private async applyRemoteDeletionReview(
+        candidates: readonly PreservingSyncRemoteDeletion[],
+        session: BackupSession,
+        signal: AbortSignal,
+    ) {
+        if (signal.aborted) {
+            return undefined;
+        }
+        const confirmed = await confirmRemoteDeletions(this.ui, candidates);
+        if (!confirmed || signal.aborted) {
+            return undefined;
+        }
+        return await this.runExclusiveSync(async () => {
+            const target = this.captureBackupTarget();
+            return await applyRemoteSyncDeletions(candidates, {
+                app: this.app,
+                vault: this.vaultAccess,
+                includes: this.syncScope(target),
+                verifyBackup: async () => {
+                    if (syncDestinationKey(target) !== syncDestinationKey(session.target)) {
+                        throw new Error("The backup destination changed. Run sync again to review deletions.");
+                    }
+                    await session.catalogue.verify();
+                },
+            }, signal);
+        });
+    }
+
     private async syncAutomatically() {
         const controller = new AbortController();
         const progress = new ProgressFragment({ title: "Checking files" });
@@ -326,11 +361,7 @@ export default class DiffZipBackupPlugin extends Plugin {
             await this.runExclusiveSync(async () => {
                 const session = await this.openBackupSession();
                 const include = this.syncScope(session.target);
-                const { storage, folder } = session.target;
-                const destination = storage.type === StorageAccessorTypes.S3
-                    ? [storage.type, storage.settings.endPoint, storage.settings.bucket, storage.normalizePath(folder)]
-                    : [storage.type, storage.normalizePath(folder)];
-                const id = await computeDigest(new TextEncoder().encode(JSON.stringify(destination)));
+                const id = await computeDigest(new TextEncoder().encode(syncDestinationKey(session.target)));
                 const baselineKey = `${this.manifest.id}:sync-baseline:${id}`;
                 const stored: unknown = this.app.loadLocalStorage(baselineKey);
                 const common = new Map<string, string>();
@@ -369,13 +400,12 @@ export default class DiffZipBackupPlugin extends Plugin {
                 }
                 this.app.saveLocalStorage(baselineKey, Object.fromEntries(common));
                 const summary = [`Sync completed. Pulled ${result.pulled.length}, pushed ${result.pushed.length}.`];
-                if (result.held.length > 0) {
-                    summary.push(`Held for review (${result.held.length}): ${result.held.map(({ path }) => path).join(", ")}`);
-                }
                 if (result.copies.length > 0) {
                     summary.push(`Conflict copies: ${result.copies.join(", ")}`);
                 }
-                dialog.finish(summary.join("\n"));
+                const review = createSyncDeletionReview(result.held,
+                    (candidates, signal) => this.applyRemoteDeletionReview(candidates, session, signal));
+                dialog.finish(summary.join("\n"), review);
             });
         } catch (error) {
             const committed = error instanceof PartialSendError ? ` Published ZIP batches: ${error.publishedBatches}.` : "";

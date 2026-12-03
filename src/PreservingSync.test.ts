@@ -245,25 +245,37 @@ Deno.test("planner holds confirmed deletions and transmits new one-sided files",
     });
     await io.seedRemote("seen-remote.md", "current");
     await io.seedRemote("new-remote.md", "remote-new");
+    for (const path of ["edited-here.md", "unverified.md", "already-deleted.md"]) {
+        io.remote[path] = { ...io.remote["remote-deleted.md"], filename: path };
+    }
+    io.remote["unavailable.md"] = { filename: "unavailable.md", digest: "", mtime: 0, history: [] };
 
+    const matchedDigest = await digestText("old-remote");
     const local = new Map<string, SyncVersion>([
-        ["remote-deleted.md", version(await digestText("old-remote"))],
+        ["remote-deleted.md", version(matchedDigest)],
+        ["edited-here.md", version(await digestText("local edit"))],
+        ["unverified.md", version(matchedDigest)],
         ["new-local.md", version(await digestText("local-new"))],
         ["seen-local.md", version(await digestText("local-content"))],
     ]);
     const common = new Map([
-        ["remote-deleted.md", await digestText("old-remote")],
+        ["remote-deleted.md", matchedDigest],
+        ["edited-here.md", matchedDigest],
         ["seen-remote.md", await digestText("previous")],
         ["seen-local.md", await digestText("previous")],
         ["absent-everywhere.md", await digestText("previous")],
     ]);
 
     const plan = planPreservingSync(local, io.remote, common);
-    assertEquals(
-        plan.holds.map((item) => item.path),
-        ["absent-everywhere.md", "remote-deleted.md", "seen-local.md", "seen-remote.md"],
-        "Previously seen missing paths and remote tombstones should be held"
-    );
+    assertEquals(plan.holds, [
+        { path: "absent-everywhere.md", reason: "missing-from-backup" },
+        { path: "edited-here.md", reason: "local-edit" },
+        { path: "remote-deleted.md", reason: "remote-deletion", expectedLocalDigest: matchedDigest },
+        { path: "seen-local.md", reason: "missing-from-backup" },
+        { path: "seen-remote.md", reason: "missing-from-vault" },
+        { path: "unavailable.md", reason: "unavailable" },
+        { path: "unverified.md", reason: "no-common-version" },
+    ], "Only explicit remote deletions of matching local files are eligible for application");
     assertEquals(
         plan.pushes.map((item) => item.path),
         ["new-local.md"],
@@ -328,7 +340,7 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
     );
     assertEquals(result.pulled, ["download.md"], "Pull result should name the local write");
     assertEquals(result.pushed, ["upload.md"], "Push result should name the published path");
-    assertEquals(result.held, [{ path: "deleted.md", reason: "deletion" }], "Tombstone should remain held");
+    assertEquals(result.held, [{ path: "deleted.md", reason: "no-common-version" }], "A tombstone without a common version should remain held");
     assertEquals(
         [...result.common.keys()].sort(),
         ["download.md", "upload.md"],

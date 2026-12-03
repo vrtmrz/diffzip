@@ -30,11 +30,15 @@ export type SameVersion = {
     version: SyncVersion;
 };
 
-export type PreservingSyncHoldReason = "deletion" | "unavailable";
-
-export type PreservingSyncHold = {
+export type PreservingSyncRemoteDeletion = {
     path: string;
-    reason: PreservingSyncHoldReason;
+    reason: "remote-deletion";
+    expectedLocalDigest: string;
+};
+
+export type PreservingSyncHold = PreservingSyncRemoteDeletion | {
+    path: string;
+    reason: "unavailable" | "missing-from-backup" | "missing-from-vault" | "local-edit" | "no-common-version";
 };
 
 export type PreservingSyncPlan = {
@@ -158,7 +162,14 @@ export function planPreservingSync(
         const commonDigest = common.get(path);
 
         if (state.kind === "deleted") {
-            plan.holds.push({ path, reason: "deletion" });
+            if (!localVersion) {
+                continue;
+            }
+            if (localVersion.digest === commonDigest) {
+                plan.holds.push({ path, reason: "remote-deletion", expectedLocalDigest: localVersion.digest });
+            } else {
+                plan.holds.push({ path, reason: commonDigest === undefined ? "no-common-version" : "local-edit" });
+            }
             continue;
         }
 
@@ -169,7 +180,7 @@ export function planPreservingSync(
 
         if (state.kind === "absent") {
             if (wasSeen) {
-                plan.holds.push({ path, reason: "deletion" });
+                plan.holds.push({ path, reason: "missing-from-backup" });
             } else if (localVersion) {
                 plan.pushes.push({ path, ...copyVersion(localVersion) });
             }
@@ -177,7 +188,7 @@ export function planPreservingSync(
         }
 
         if (wasSeen && !localVersion) {
-            plan.holds.push({ path, reason: "deletion" });
+            plan.holds.push({ path, reason: "missing-from-vault" });
             continue;
         }
 
@@ -241,7 +252,7 @@ export function planKeepBoth(
         const localVersion = local.get(path);
         const state = remoteState(remote, path);
         if (state.kind === "deleted") {
-            plan.holds.push({ path, reason: "deletion" });
+            plan.holds.push({ path, reason: "no-common-version" });
         } else if (state.kind !== "active" || !localVersion) {
             plan.holds.push({ path, reason: "unavailable" });
         } else if (localVersion.digest === state.version.digest) {
