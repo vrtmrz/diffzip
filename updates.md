@@ -9,7 +9,7 @@
 - Take a full backup and keep earlier history.\
   Use `Take a Full Backup of This Vault` to save all eligible files again, including unchanged files. The completed backup becomes the starting point for subsequent differential backups. A full backup can use more space and take longer to save or upload. Use `Restore from Backup` → `Full backup` to restore the completed run.
 - Keep both edits during lightweight synchronisation.\
-  Choose `Keep Both` in selective sync, or run `Sync Remote Backup and Keep Both` to skip file selection. DiffZip keeps the shared edit at the original path and saves a dated copy of the local edit in both the vault and the backup. The command without file selection holds deletions for review.
+  Choose `Keep Both` in `Sync Remote Backup (Review Changes)`, or run `Sync Remote Backup (Keep Both)` to skip file selection. DiffZip keeps the shared edit at the original path and saves a dated copy of the local edit in both the vault and the backup. The command without file selection holds deletions for review.
 
 ### Fixed
 

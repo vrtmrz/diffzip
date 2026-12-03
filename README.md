@@ -91,11 +91,11 @@ We can decide action per file as `None`, `Fetch` (take remote to local), `Send` 
 When send is selected, files are grouped into multiple ZIPs while respecting both limits (`Max files in a single ZIP` and `Max total source size in a single ZIP in MB`).
 The TOC is updated sequentially per committed ZIP.
 
-1. Perform `Sync Remote Backup` from the command palette.
+1. Perform `Sync Remote Backup (Review Changes)` from the command palette.
 2. Select an action for each file.
 3. Perform `Apply` to run the selected sync operations.
 
-For sync with a progress dialogue, use `Sync Remote Backup and Keep Both`.
+To sync without selecting files, use `Sync Remote Backup (Keep Both)`.
 For both workflows and screenshots, see the [lightweight synchronisation guide](docs/lightweight-sync-guide.md).
 
 Both sync commands require an S3-compatible bucket or `Anywhere (Desktop only)`.
@@ -116,7 +116,7 @@ Legacy command meanings:
 | `Legacy: Restore from backups per folder` | Use the older folder-oriented restore flow. |
 | `Legacy: Fetch all new files from the backups` | Restore files from backup history when the local file is missing or older than the backup revision. Existing local files that are newer or identical are left alone. |
 | `Legacy: ⚠ Restore Vault from backups and delete with deletion` | Restore the vault from backup history, then remove local files represented by applicable deletion records. The confirmation lists both operations before they begin. |
-| `Legacy: Selective Sync Remote Backup` | Open the older command entry for the current `Sync Remote Backup` workflow. |
+| `Legacy: Selective Sync Remote Backup` | Open the older command entry for the current `Sync Remote Backup (Review Changes)` workflow. |
 
 ## Settings
 

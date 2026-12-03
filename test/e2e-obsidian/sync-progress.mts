@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { withObsidianPage } from "@vrtmrz/obsidian-test-session";
-import type { App } from "obsidian";
+import type { App, Command } from "obsidian";
 import type { Page } from "playwright";
 import type { StorageAccessor } from "../../src/StorageAccessor/StorageAccessor.ts";
 import type { DiffZipBackupSettings } from "../../src/types.ts";
@@ -28,7 +28,10 @@ interface SyncProgressTestWindow {
             settings: DiffZipBackupSettings;
             vaultAccess: Pick<StorageAccessor, "readBinary">;
         }> };
-        commands: { executeCommandById(id: string): boolean };
+        commands: {
+            executeCommandById(id: string): boolean;
+            listCommands(): Pick<Command, "id" | "name">[];
+        };
     };
     diffZipProgress: ScanProgress[];
 }
@@ -48,6 +51,19 @@ try {
     const backup = join(testSession.vault.path, "preview-backup");
     await mkdir(backup);
     await withObsidianPage(testSession.session.remoteDebuggingPort, async (page) => {
+        const commandNames = await page.evaluate((pluginId) => {
+            const root = globalThis as unknown as SyncProgressTestWindow;
+            const names = new Map(root.app.commands.listCommands().map(({ id, name }) => [id, name]));
+            return [
+                names.get(`${pluginId}:check-and-mirror-remote`),
+                names.get(`${pluginId}:sync-remote-keep-both`),
+            ];
+        }, DIFFZIP_PLUGIN_ID);
+        assert.deepEqual(commandNames, [
+            "Differential ZIP Backup: Sync Remote Backup (Review Changes)",
+            "Differential ZIP Backup: Sync Remote Backup (Keep Both)",
+        ]);
+
         await page.evaluate(async ({ pluginId, paths, backup }) => {
             const root = globalThis as unknown as SyncProgressTestWindow;
             const plugin = root.app.plugins.plugins[pluginId];
@@ -77,7 +93,7 @@ try {
                 return await readBinary(path);
             };
             if (!root.app.commands.executeCommandById(`${pluginId}:check-and-mirror-remote`)) {
-                throw new Error("Sync Remote Backup command is unavailable");
+                throw new Error("Sync Remote Backup (Review Changes) is unavailable");
             }
         }, { pluginId: DIFFZIP_PLUGIN_ID, paths, backup });
 
@@ -93,7 +109,7 @@ try {
             const root = globalThis as unknown as SyncProgressTestWindow;
             root.diffZipProgress = [];
             if (!root.app.commands.executeCommandById(`${pluginId}:sync-remote-keep-both`)) {
-                throw new Error("The sync command that keeps both versions is unavailable");
+                throw new Error("Sync Remote Backup (Keep Both) is unavailable");
             }
         }, DIFFZIP_PLUGIN_ID);
         const dialog = page.locator(".diffzip-sync-progress-dialog");

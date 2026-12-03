@@ -1288,12 +1288,12 @@ export default class DiffZipBackupPlugin extends Plugin {
         });
         this.addCommand({
             id: "check-and-mirror-remote",
-            name: "Sync Remote Backup",
+            name: "Sync Remote Backup (Review Changes)",
             callback: openSyncDialog,
         });
         this.addCommand({
             id: "sync-remote-keep-both",
-            name: "Sync Remote Backup and Keep Both",
+            name: "Sync Remote Backup (Keep Both)",
             callback: async () => {
                 if (hasRemoteStorage()) {
                     await this.syncAutomatically();

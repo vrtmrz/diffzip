@@ -8,7 +8,7 @@ The examples in this guide use actual Obsidian captures with fictional note cont
 
 ## Review changes before syncing
 
-1. Run `Sync Remote Backup` from the Obsidian command palette.
+1. Run `Sync Remote Backup (Review Changes)` from the Obsidian command palette.
 2. Wait for the `Selective Sync Remote` dialogue to open.
 3. On a row marked `Conflict`, choose `Keep Both` (the double-square icon), or press `Sync and Keep Both` to select `Keep Both` for all conflict rows.
 4. Review the selection on every row before pressing `Apply`, because `Sync and Keep Both` also applies the usual default actions to other rows.
@@ -17,7 +17,7 @@ The examples in this guide use actual Obsidian captures with fictional note cont
 
 ## Skip file selection
 
-1. Run `Sync Remote Backup and Keep Both` from the Obsidian command palette. DiffZip opens the `Sync via Differential ZIP` progress dialogue.
+1. Run `Sync Remote Backup (Keep Both)` from the Obsidian command palette. DiffZip opens the `Sync via Differential ZIP` progress dialogue.
 2. Wait for the run to complete and check the summary before closing the dialogue.
 
 DiffZip remembers the last matching contents per vault and destination. It synchronises one-sided changes, preserves both edits when both sides change or when files at the same path have different contents and no saved common version, and holds deletions for review.
