@@ -1,5 +1,30 @@
 # Updates
 
+## 0.1.17
+
+3rd December, 2026
+
+### New features
+
+- Take a full backup and keep earlier history.\
+  Use `Take a Full Backup of This Vault` to save all eligible files again, including unchanged files. The completed backup becomes the starting point for subsequent differential backups. A full backup can use more space and take longer to save or upload. Use `Restore from Backup` → `Full backup` to restore the completed run.
+- Keep both edits during lightweight synchronisation.\
+  Choose `Keep Both` in selective sync, or run `Sync Remote Backup and Keep Both` to skip file selection. DiffZip keeps the shared edit at the original path and saves a dated copy of the local edit in both the vault and the backup. The command without file selection holds deletions for review.
+
+### Fixed
+
+- The progress bar in `Selective Sync Remote` now advances as DiffZip checks the eligible vault files before opening the comparison table.
+
+### Improved
+
+- Backup preparation can continue while the preceding ZIP is saved, and progress updates during file checks.
+- Restoring files skips the active local backup catalogue when it would otherwise be overwritten. On S3-compatible storage, conditional writes protect the catalogue from stale updates.
+- Updated dependencies and added guides for [backup and restore](docs/backup-and-restore-guide.md) and [lightweight synchronisation](docs/lightweight-sync-guide.md).
+
+### Restore points
+
+A restore point can still reference ZIPs created before a full backup. Keep the catalogue and the ZIPs referenced by the restore point you intend to use.
+
 ## 0.1.15
 
 4th November, 2026
