@@ -1150,7 +1150,7 @@ export default class DiffZipBackupPlugin extends Plugin {
         });
         this.addCommand({
             id: "create-full-backup",
-            name: "Create Full Backup",
+            name: "Take a Full Backup of This Vault",
             callback: async () => {
                 await this.createFullBackup();
             },
