@@ -443,9 +443,13 @@ export default class DiffZipBackupPlugin extends Plugin {
     async createFullBackup() {
         const action = await this.ui.confirmAction({
             title: "Create a full backup?",
-            message: "This includes unchanged files.",
+            message:
+                "This saves every file in the backup scope, including unchanged files that have already been backed up. " +
+                "The completed backup becomes the starting point for future differential backups of these files.\n\n" +
+                "A full backup can be larger and take longer to save or upload. " +
+                "Allow enough time and storage space for it to finish.",
             actions: ["create", "cancel"],
-            labels: { create: "Create full backup", cancel: "Cancel" },
+            labels: { create: "Proceed", cancel: "Cancel for now" },
             defaultAction: "cancel",
         }, "create-full-backup");
         if (action !== "create") {
