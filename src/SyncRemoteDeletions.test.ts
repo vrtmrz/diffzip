@@ -18,6 +18,8 @@ function vaultFixture(entries: Record<string, string>) {
     const trashed: string[] = [];
     const replaceBeforeTrash = new Set<string>();
     const trashFails = new Set<string>();
+    const trashReturnsFalse = new Set<string>();
+    const trashDoesNothing = new Set<string>();
     const scope = new Set(Object.keys(entries));
 
     const storage = {
@@ -43,6 +45,12 @@ function vaultFixture(entries: Record<string, string>) {
                 if (trashFails.has(file.path)) {
                     return Promise.reject(new Error("Trash unavailable."));
                 }
+                if (trashReturnsFalse.has(file.path)) {
+                    return Promise.resolve(false);
+                }
+                if (trashDoesNothing.has(file.path)) {
+                    return Promise.resolve();
+                }
                 trashed.push(file.path);
                 files.delete(file.path);
                 return Promise.resolve();
@@ -50,7 +58,7 @@ function vaultFixture(entries: Record<string, string>) {
         },
     } as unknown as App;
 
-    return { app, storage, files, trashed, replaceBeforeTrash, trashFails, scope };
+    return { app, storage, files, trashed, replaceBeforeTrash, trashFails, trashReturnsFalse, trashDoesNothing, scope };
 }
 
 async function deletion(path: string): Promise<PreservingSyncRemoteDeletion> {
@@ -118,4 +126,46 @@ Deno.test("remote deletions recheck local contents and keep changed or failed fi
     assertEquals(fixture.trashed, ["safe.md"]);
     assertEquals(result.needsReview.map(({ path }) => path), ["changed.md", "raced.md", "excluded.md", "failed.md"]);
     assertEquals([...fixture.files.keys()], ["changed.md", "raced.md", "excluded.md", "failed.md"]);
+});
+
+
+Deno.test("remote deletions report failure when Obsidian does not remove a file", async () => {
+    const fixture = vaultFixture({ "false.md": "original", "void.md": "original" });
+    fixture.trashReturnsFalse.add("false.md");
+    fixture.trashDoesNothing.add("void.md");
+    const result = await applyRemoteSyncDeletions(
+        [await deletion("false.md"), await deletion("void.md")],
+        {
+            app: fixture.app,
+            vault: fixture.storage,
+            includes: () => true,
+            verifyBackup: () => Promise.resolve(),
+        },
+        new AbortController().signal,
+    );
+    assertEquals(result.deleted, []);
+    assertEquals(result.needsReview.map(({ path }) => path), ["false.md", "void.md"]);
+    assertEquals([...fixture.files.keys()], ["false.md", "void.md"]);
+});
+
+Deno.test("remote deletions stop when the catalogue changes between files", async () => {
+    const fixture = vaultFixture({ "first.md": "original", "later.md": "original" });
+    const result = await applyRemoteSyncDeletions(
+        [await deletion("first.md"), await deletion("later.md")],
+        {
+            app: fixture.app,
+            vault: fixture.storage,
+            includes: () => true,
+            verifyBackup: () => fixture.trashed.length === 0
+                ? Promise.resolve()
+                : Promise.reject(new Error("Catalogue updated between files.")),
+        },
+        new AbortController().signal,
+    );
+    assertEquals(result, {
+        deleted: ["first.md"],
+        needsReview: [{ path: "later.md", reason: "Catalogue updated between files." }],
+    });
+    assertEquals(fixture.trashed, ["first.md"]);
+    assertEquals([...fixture.files.keys()], ["later.md"]);
 });

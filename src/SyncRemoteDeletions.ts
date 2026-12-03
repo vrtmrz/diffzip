@@ -1,5 +1,5 @@
 import type { UiInteractions } from "@vrtmrz/obsidian-plugin-kit/ui";
-import type { App } from "obsidian";
+import type { App, TFile } from "obsidian";
 import type { PreservingSyncHold, PreservingSyncRemoteDeletion } from "./PreservingSync.ts";
 import type { StorageAccessor } from "./StorageAccessor/StorageAccessor.ts";
 import { checkSyncCancellation, createSyncVault } from "./SyncVault.ts";
@@ -85,29 +85,47 @@ function messageFrom(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-async function trashUnchangedFile(
+interface LocalDeletionSnapshot {
+    path: string;
+    file: TFile;
+    mtime: number;
+    size: number;
+}
+
+async function prepareLocalDeletion(
     app: App,
     readLocal: ReturnType<typeof createSyncVault>["readLocal"],
     { path, expectedLocalDigest }: PreservingSyncRemoteDeletion,
-    signal: AbortSignal,
-): Promise<boolean> {
+): Promise<LocalDeletionSnapshot | null> {
     const file = app.vault.getFileByPath(path);
     const local = await readLocal(path);
     if (local === null) {
-        return false;
+        return null;
     }
     if (!file) {
         throw new Error("Obsidian could not access this file for deletion.");
     }
-    const digest = await computeDigest(new Uint8Array(local.data));
+    if (await computeDigest(new Uint8Array(local.data)) !== expectedLocalDigest) {
+        throw new Error("The local file changed after sync.");
+    }
+    return { path, file, mtime: local.mtime, size: local.data.byteLength };
+}
+
+async function trashCheckedFile(
+    app: App,
+    { path, file, mtime, size }: LocalDeletionSnapshot,
+    signal: AbortSignal,
+): Promise<void> {
     const current = await app.vault.adapter.stat(path);
-    if (digest !== expectedLocalDigest || app.vault.getFileByPath(path) !== file || file.path !== path ||
-        current?.type !== "file" || current.mtime !== local.mtime || current.size !== local.data.byteLength) {
+    if (app.vault.getFileByPath(path) !== file || file.path !== path ||
+        current?.type !== "file" || current.mtime !== mtime || current.size !== size) {
         throw new Error("The local file changed after sync.");
     }
     checkSyncCancellation(signal);
-    await app.fileManager.trashFile(file);
-    return true;
+    const removed = await app.fileManager.trashFile(file);
+    if (removed === false || await app.vault.adapter.stat(path)) {
+        throw new Error("Obsidian could not confirm the deletion.");
+    }
 }
 
 export async function applyRemoteSyncDeletions(
@@ -115,17 +133,10 @@ export async function applyRemoteSyncDeletions(
     { app, vault, includes, verifyBackup }: RemoteDeletionContext,
     signal: AbortSignal,
 ): Promise<SyncDeletionResult> {
-    try {
-        await verifyBackup();
-    } catch (error) {
-        const reason = messageFrom(error);
-        return { deleted: [], needsReview: candidates.map(({ path }) => ({ path, reason })) };
-    }
-
     const deleted: string[] = [];
     const needsReview: SyncReviewItem[] = [];
     const { readLocal } = createSyncVault(app, vault);
-    for (const candidate of candidates) {
+    for (const [index, candidate] of candidates.entries()) {
         if (signal.aborted) {
             break;
         }
@@ -134,9 +145,22 @@ export async function applyRemoteSyncDeletions(
             continue;
         }
         try {
-            if (await trashUnchangedFile(app, readLocal, candidate, signal)) {
-                deleted.push(candidate.path);
+            const snapshot = await prepareLocalDeletion(app, readLocal, candidate);
+            if (!snapshot) {
+                continue;
             }
+            checkSyncCancellation(signal);
+            try {
+                await verifyBackup();
+            } catch (error) {
+                const reason = messageFrom(error);
+                return { deleted, needsReview: [
+                    ...needsReview,
+                    ...candidates.slice(index).map(({ path }) => ({ path, reason })),
+                ] };
+            }
+            await trashCheckedFile(app, snapshot, signal);
+            deleted.push(candidate.path);
         } catch (error) {
             needsReview.push({ path: candidate.path, reason: messageFrom(error) });
         }
