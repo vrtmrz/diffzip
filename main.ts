@@ -205,15 +205,19 @@ export default class DiffZipBackupPlugin extends Plugin {
             (settings.includeHiddenFolder || !path.split("/").some((part) => part.startsWith(".")));
     }
 
-    async scanSyncVault(include: (path: string) => boolean, report?: (path: string) => void, signal?: AbortSignal) {
+    async scanSyncVault(
+        include: (path: string) => boolean,
+        report?: (path: string, completed: number, total: number) => void,
+        signal?: AbortSignal,
+    ) {
         const vault = createSyncVault(this.app, this.vaultAccess);
         const versions = new Map<string, SyncVersion>();
-        for (const path of await this.getAllFiles()) {
+        const allFiles = await this.getAllFiles();
+        checkSyncCancellation(signal);
+        const files = allFiles.filter(include);
+        for (const [completed, path] of files.entries()) {
             checkSyncCancellation(signal);
-            if (!include(path)) {
-                continue;
-            }
-            report?.(path);
+            report?.(path, completed, files.length);
             const file = await vault.readLocal(path);
             if (file === null) {
                 throw new Error(`Local file disappeared during scanning: ${path}`);

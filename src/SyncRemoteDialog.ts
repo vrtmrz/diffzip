@@ -41,18 +41,26 @@ export class SyncRemoteDialog extends Modal {
         this.titleEl.setText("Selective Sync Remote");
         contentEl.empty();
 
-        const progress = new ProgressFragment({
-            title: "Downloading remote backup info...",
-            value: 0,
-            total: 100,
+        const status = contentEl.createDiv({
+            text: "Downloading remote backup info...",
+            attr: { role: "status" },
         });
-        contentEl.appendChild(progress.fragment);
 
         try {
             const session = await this.plugin.openBackupSession();
             const include = this.plugin.syncScope(session.target);
-            progress.title = "Scanning local vault...";
-            const local = await this.plugin.scanSyncVault(include, (path) => { progress.note = path; });
+            const title = "Scanning local vault...";
+            status.setText(title);
+            const progress = new ProgressFragment({ title });
+            const local = await this.plugin.scanSyncVault(include, (path, completed, total) => {
+                if (completed === 0) {
+                    progress.total = total;
+                    status.replaceWith(progress.fragment);
+                }
+                progress.note = path;
+                progress.value = completed;
+            });
+            progress.value = local.size;
             const remote = Object.fromEntries(Object.entries(session.catalogue.toc).filter(([path]) => include(path)));
             const items = buildSyncItems(remote, local, {
                 destructiveDefaultsEnabled: session.target.storage.settings.defaultDestructiveSyncActions,
