@@ -116,33 +116,14 @@ export class MessageBox extends Modal {
         this.component.load();
         const { contentEl } = this;
         this.titleEl.setText(this.title);
-        const div = contentEl.createDiv();
-        div.setCssStyles({
-            userSelect: "text",
-        })
-        void MarkdownRenderer.render(this.plugin.app, this.contentMd, div, "/", this.component);
+        const messageEl = contentEl.createDiv({ cls: "diffzip-message-box-content" });
+        void MarkdownRenderer.render(this.plugin.app, this.contentMd, messageEl, "/", this.component);
         const buttonSetting = new Setting(contentEl);
-
-        // buttonSetting.infoEl.style.display = "none";
-        buttonSetting.infoEl.setCssStyles({
-            display: "none",
-        });
-        // buttonSetting.controlEl.style.flexWrap = "wrap";
-        buttonSetting.controlEl.setCssStyles({
-            flexWrap: "wrap",
-        });
+        buttonSetting.infoEl.addClass("diffzip-message-box-info");
+        buttonSetting.controlEl.addClass("diffzip-message-box-actions");
 
         if (this.wideButton) {
-                // buttonSetting.controlEl.style.flexDirection = "column";
-                // buttonSetting.controlEl.style.alignItems = "center";
-                // buttonSetting.controlEl.style.justifyContent = "center";
-                // buttonSetting.controlEl.style.flexGrow = "1";
-            buttonSetting.controlEl.setCssStyles({
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                flexGrow: "1",
-            });
+            buttonSetting.controlEl.addClass("diffzip-message-box-actions-wide");
         }
 
         for (const button of this.buttons) {
@@ -157,12 +138,7 @@ export class MessageBox extends Modal {
                     btn.setCta();
                 }
                 if (this.wideButton) {
-                    // btn.buttonEl.style.flexGrow = "1";
-                    // btn.buttonEl.style.width = "100%";
-                    btn.buttonEl.setCssStyles({
-                        flexGrow: "1",
-                        width: "100%",
-                    });
+                    btn.buttonEl.addClass("diffzip-message-box-button-wide");
                 }
                 return btn;
             });

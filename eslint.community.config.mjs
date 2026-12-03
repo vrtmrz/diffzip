@@ -31,7 +31,9 @@ export default defineConfig(
         rules: {
             // The directory review reports console usage as guidance rather than a release blocker.
             "obsidianmd/rule-custom-message": "off",
-            "no-console": "warn",
+            "no-console": ["warn", { allow: ["warn", "error", "debug"] }],
+            "obsidianmd/no-unsupported-api": "error",
+            "obsidianmd/no-global-this": "error",
             // Keep existing type-safety debt visible while reserving errors for directory-review blockers.
             "@typescript-eslint/no-unsafe-argument": "warn",
             "@typescript-eslint/no-unsafe-assignment": "warn",
