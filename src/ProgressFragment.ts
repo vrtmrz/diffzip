@@ -83,6 +83,7 @@ export class ProgressFragment {
      * Indicates whether the progress UI is collapsed.
      */
     _isCollapsed: boolean = false;
+    private indeterminateBar = false;
 
     /**
      * Returns true if the progress UI is currently shown.
@@ -115,17 +116,31 @@ export class ProgressFragment {
         this.__onProgress();
     }
 
+    set indeterminate(value: boolean) {
+        this.indeterminateBar = value;
+        this.updateBarValue();
+        this.computeNumeric();
+    }
+
+    private updateBarValue() {
+        if (this.indeterminateBar) {
+            this._progressEl?.removeAttribute("value");
+        } else if (this._progressEl) {
+            this._progressEl.value = this._value;
+        }
+    }
+
     /**
      * Returns true if the progress has completed.
      */
     get isCompleted() {
-        return this.value != 0 && this._value >= this._total;
+        return !this.indeterminateBar && this.value != 0 && this._value >= this._total;
     }
     /**
      * Returns true if the progress has started.
      */
     get isStarted() {
-        return this.value != 0 && this._total != 0;
+        return !this.indeterminateBar && this.value != 0 && this._total != 0;
     }
 
     /**
@@ -152,9 +167,7 @@ export class ProgressFragment {
 
     set value(val: number) {
         this._value = val;
-        if (this._progressEl) {
-            this._progressEl.value = val;
-        }
+        this.updateBarValue();
         this.computeNumeric();
         if (this.isCompleted && this._onComplete) {
             window.setTimeout(() => this._onComplete?.(), 10);

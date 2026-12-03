@@ -313,7 +313,8 @@ export default class DiffZipBackupPlugin extends Plugin {
 
     private async syncAutomatically() {
         const controller = new AbortController();
-        const progress = new ProgressFragment({ title: "Checking files", total: 0 });
+        const progress = new ProgressFragment({ title: "Checking files" });
+        progress.indeterminate = true;
         const dialog = new SyncProgressDialog(this.app, {
             title: "Sync via Differential ZIP",
             content: progress.fragment,
@@ -340,7 +341,16 @@ export default class DiffZipBackupPlugin extends Plugin {
                         }
                     }
                 }
-                const local = await this.scanSyncVault(include, (path) => { progress.note = path; }, controller.signal);
+                const local = await this.scanSyncVault(include, (path, completed, total) => {
+                    if (completed === 0) {
+                        progress.total = total;
+                        progress.indeterminate = false;
+                    }
+                    progress.note = path;
+                    progress.value = completed;
+                }, controller.signal);
+                progress.indeterminate = true;
+                progress.note = "";
                 const plan = planPreservingSync(local, session.catalogue.toc, common, include);
                 const result = await this.runPreservingPlan(plan, session, ({ stage, path }) => {
                     progress.title = stage === "push" ? "Push" : stage === "replace" ? "Applying remote files" : "Pull";
@@ -374,6 +384,8 @@ export default class DiffZipBackupPlugin extends Plugin {
                 : `Sync failed: ${error instanceof Error ? error.message : String(error)}`;
             const saved = copies.size > 0 ? `\nConflict copies: ${Array.from(copies).join(", ")}` : "";
             dialog.finish(message + saved);
+        } finally {
+            progress.collapsed = true;
         }
     }
 

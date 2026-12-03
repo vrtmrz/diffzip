@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- The progress bar in `Selective Sync Remote` now advances as DiffZip checks the eligible vault files before opening the comparison table.
+- The progress bar now advances as DiffZip checks vault files in both sync workflows. Sync without file selection also shows activity while transferring files.
 
 ### Improved
 
