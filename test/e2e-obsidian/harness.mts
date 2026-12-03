@@ -52,8 +52,8 @@ export interface DiffZipTestSession {
 }
 
 export interface StartDiffZipTestSessionOptions {
-    /** Restore plan fixture to seed before Obsidian starts. Defaults to the original single-file plan. */
-    restorePlan?: "single" | "large" | "history" | "failure";
+    /** Restore fixture to seed before Obsidian starts. Use 'none' for a clean vault; defaults to the single-file fixture. */
+    restorePlan?: "none" | "single" | "large" | "history" | "failure";
 }
 
 async function writeRestorePlan(vaultPath: string, toc: Record<string, RestoreTocEntry>): Promise<void> {
@@ -220,7 +220,7 @@ export async function startDiffZipTestSession({
         if (restorePlan === "large") await seedLargeRestorePlan(vault.path);
         else if (restorePlan === "history") await seedHistoryRestorePlan(vault.path);
         else if (restorePlan === "failure") await seedFailureRestorePlan(vault.path);
-        else await seedSingleRestorePlan(vault.path);
+        else if (restorePlan === "single") await seedSingleRestorePlan(vault.path);
         const session = await startObsidianPluginSession({
             binary: requireObsidianBinary(),
             cliBinary: cli.binary,

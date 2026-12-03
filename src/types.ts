@@ -61,7 +61,14 @@ export const DEFAULT_SETTINGS: DiffZipBackupSettings = {
 export type FileInfo = {
     filename: string;
     digest: string;
-    history: { zipName: string; modified: string; missing?: boolean; processed?: number; digest: string }[];
+    history: {
+        zipName: string;
+        modified: string;
+        missing?: boolean;
+        processed?: number;
+        digest: string;
+        fullBackupId?: string;
+    }[];
     mtime: number;
     processed?: number;
     missing?: boolean;

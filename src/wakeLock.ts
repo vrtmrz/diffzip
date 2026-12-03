@@ -7,6 +7,8 @@ import {
 export type DiffZipWakeLockLabel =
     | "archive-restore"
     | "differential-backup"
+    | "full-backup"
+    | "preserving-sync"
     | "selective-sync-fetch"
     | "selective-sync-send";
 

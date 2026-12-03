@@ -19,6 +19,30 @@
     flex-direction: column;
 }
 
+.diffzip-message-box-content {
+    user-select: text;
+}
+
+.diffzip-message-box-info {
+    display: none;
+}
+
+.diffzip-message-box-actions {
+    flex-wrap: wrap;
+}
+
+.diffzip-message-box-actions-wide {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    flex-grow: 1;
+}
+
+.diffzip-message-box-button-wide {
+    flex-grow: 1;
+    width: 100%;
+}
+
 /* ── Selective Apply dialog ─────────────────────────── */
 .diffzip-sync-dialog {
     display: flex;
@@ -270,6 +294,8 @@
 
 .diffzip-sync-progress-message {
     min-height: 1.2em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .diffzip-sync-progress-buttons {

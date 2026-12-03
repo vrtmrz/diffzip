@@ -1,3 +1,5 @@
+import type { FileInfo, FileInfos } from "./types.ts";
+
 export type SyncOperation =
     | "Add"
     | "Updated"
@@ -7,7 +9,7 @@ export type SyncOperation =
     | "Extra (Delete)"
     | "Same";
 
-export type SyncAction = "None" | "Fetch" | "Send";
+export type SyncAction = "None" | "Fetch" | "Send" | "Keep Both";
 
 export type PlannerOptions = {
     destructiveDefaultsEnabled: boolean;
@@ -17,6 +19,9 @@ export function getAllowedActions(operation: SyncOperation): SyncAction[] {
     if (operation === "Same") return ["None"];
     if (operation === "Add") return ["None", "Fetch"];
     if (operation === "Extra (Delete)") return ["None", "Send"];
+    if (operation === "Updated" || operation === "Old" || operation === "Conflict") {
+        return ["None", "Fetch", "Send", "Keep Both"];
+    }
     return ["None", "Fetch", "Send"];
 }
 
@@ -99,24 +104,9 @@ export function planSendBatches(
     return { batches, oversizedFiles };
 }
 
-export type TocHistory = {
-    zipName: string;
-    modified: string;
-    missing?: boolean;
-    processed?: number;
-    digest: string;
-};
-
-export type TocEntry = {
-    filename: string;
-    digest: string;
-    history: TocHistory[];
-    mtime: number;
-    processed?: number;
-    missing?: boolean;
-};
-
-export type TocMap = Record<string, TocEntry>;
+export type TocHistory = FileInfo["history"][number];
+export type TocEntry = FileInfo;
+export type TocMap = FileInfos;
 
 export type TocUpdate =
     | {
@@ -234,14 +224,14 @@ export function applySendBatchToToc(
     zipName: string,
     processedAt: number,
 ): TocMap {
-    const next: TocMap = { ...toc };
+    const next = new Map(Object.entries(toc));
 
     for (const update of updates) {
-        const existing = next[update.filename];
+        const existing = next.get(update.filename);
         const existingHistory = existing?.history ?? [];
 
         if (update.kind === "file") {
-            next[update.filename] = {
+            next.set(update.filename, {
                 filename: update.filename,
                 digest: update.digest,
                 mtime: update.mtime,
@@ -256,11 +246,11 @@ export function applySendBatchToToc(
                         digest: update.digest,
                     },
                 ],
-            };
+            });
             continue;
         }
 
-        next[update.filename] = {
+        next.set(update.filename, {
             filename: update.filename,
             digest: "",
             mtime: update.modifiedTime,
@@ -276,8 +266,8 @@ export function applySendBatchToToc(
                     digest: "",
                 },
             ],
-        };
+        });
     }
 
-    return next;
+    return Object.fromEntries(next);
 }

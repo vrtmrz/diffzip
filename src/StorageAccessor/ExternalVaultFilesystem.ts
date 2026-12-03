@@ -1,9 +1,10 @@
 import type { Stat } from "obsidian";
 import { StorageAccessor } from "./StorageAccessor.ts";
 import { FileType, StorageAccessorTypes } from "./storage-accessor-types.ts";
+import { readTOCFile, replaceTOCFile, withTOCWriteLock, type TOCFileSystem, type TOCPathAPI } from "./TOCFileSystem.ts";
 import { toArrayBuffer } from "../util.ts";
 
-type DesktopPathAPI = {
+type DesktopPathAPI = TOCPathAPI & {
     sep: string;
     normalize: (path: string) => string;
     resolve: (...paths: string[]) => string;
@@ -14,12 +15,10 @@ type DesktopFileStat = {
     isFile: () => boolean;
 };
 
-type FsAPI = {
+type FsAPI = TOCFileSystem & {
     mkdir: (path: string, options: { recursive: true }) => Promise<unknown>;
     writeFile: (path: string, data: Uint8Array<ArrayBuffer>) => Promise<unknown>;
-    readFile: (path: string) => Promise<Uint8Array<ArrayBufferLike>>;
     stat: (path: string) => Promise<DesktopFileStat>;
-    rm: (path: string, options: { force: true }) => Promise<unknown>;
 };
 
 type DesktopFileSystemAdapter = {
@@ -68,6 +67,27 @@ export class ExternalVaultFilesystem extends StorageAccessor {
         return toArrayBuffer(buffer);
     }
 
+    override async readVersionedTOC(path: string, mode: "decoded" | "raw" = "decoded"): Promise<{ content: ArrayBuffer | null; revision: string | null }> {
+        const stored = await readTOCFile(this.fsPromises, path);
+        if (stored === null) return { content: null, revision: null };
+        const bytes = toArrayBuffer(stored);
+        return {
+            content: mode === "raw" ? bytes : await this.decodeBinaryForStorage(bytes),
+            revision: await this.revisionForStoredBinary(stored),
+        };
+    }
+
+    override async writeVersionedTOC(path: string, data: ArrayBuffer, revision: string | null): Promise<void> {
+        await this.ensureDirectory(path);
+        const fs = this.fsPromises;
+        await withTOCWriteLock(fs, this.desktopAdapter.path, path, async () => {
+            const current = await readTOCFile(fs, path);
+            await this.verifyTOCRevision(current, revision);
+            const stored = await this.encodeBinaryForStorage(data);
+            await replaceTOCFile(fs, path, stored);
+        });
+    }
+
     async deleteBinary(path: string): Promise<boolean> {
         try {
             await this.fsPromises.rm(path, { force: true });
@@ -99,7 +119,7 @@ export class ExternalVaultFilesystem extends StorageAccessor {
     async stat(_path: string): Promise<false | Stat> {
         await Promise.resolve();
         //
-        // It is not used on external vault for `backup` accessing. If we want to use this for vaultAccess, uncomment and test this.
+        // It is not used on external vault for `backup` accessing. If we want to use this for `vaultAccess`, uncomment and test this.
         //
         // const nPath = this.normalizePath(path);
         // const stat = await this.fsPromises.stat(nPath).catch(() => false as false);

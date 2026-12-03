@@ -10,6 +10,8 @@ The legacy-folder-restore scenario selects a restore point containing both an or
 
 The wake-lock scenario creates a Vault fixture, invokes the real differential-backup entry point, removes the original, and restores it from the generated ZIP. It verifies that one logical wake-lock lease is active and released for both operations, confirms that the fixture reached `backupinfo.md`, and checks the restored content. Platform support is collected as evidence rather than required on desktop. Physical display behaviour for backup, restore, and selective sync remains a manual mobile review.
 
+The RustFS scenario uses Node.js 24, Docker, and one temporary Obsidian vault. It checks initial S3 backup through the custom HTTP handler, refusal of stale catalogue writes, and restoration from an encrypted full backup split across two ZIPs. The test starts and removes a loopback-only `rustfs/rustfs:1.0.0` container. Set `DIFFZIP_RUSTFS_IMAGE` to use another RustFS image.
+
 The suite is currently validated on Linux only. Set `OBSIDIAN_BINARY` and `OBSIDIAN_CLI` when the executables are outside the discovery paths inherited from the shared test-session package.
 
 ```bash
@@ -18,6 +20,7 @@ npm run test:e2e:obsidian:restore-confirmation
 npm run test:e2e:obsidian:legacy-folder-restore
 npm run test:e2e:obsidian:mirror-delete-semantics
 npm run test:e2e:obsidian:wake-lock
+npm run test:e2e:obsidian:rustfs
 ```
 
 Set `E2E_OBSIDIAN_KEEP_VAULT=true` to preserve the temporary vault and isolated application state for debugging.

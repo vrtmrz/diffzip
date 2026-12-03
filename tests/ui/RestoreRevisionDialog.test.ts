@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import RestoreRevisionDialog from "../../src/RestoreRevisionDialog.svelte";
 import { LATEST } from "../../src/restoreConstants.ts";
 import type { FileInfos } from "../../src/types.ts";
+import type { FullBackupRun } from "../../src/FullBackup.ts";
 
 const olderVisible = Date.parse("2024-01-01T00:00:00.000Z");
 const restorePoint = Date.parse("2024-02-01T00:00:00.000Z");
@@ -229,5 +230,45 @@ describe("RestoreRevisionDialog", () => {
             "all-delete",
             "restored/"
         );
+    });
+
+    it("selects a full run by ID, labels it with its run time, and passes the prefix", async () => {
+        const user = userEvent.setup();
+        const onApply = vi.fn().mockResolvedValue(undefined);
+        const onApplyFullBackup = vi.fn().mockResolvedValue(undefined);
+        const processedAt = Date.parse("2024-05-06T07:08:09.000Z");
+        const fullBackups: FullBackupRun[] = [{ id: "full-run-12345678", processedAt }];
+
+        render(RestoreRevisionDialog, {
+            props: {
+                plugin: {},
+                toc: createToc(),
+                fullBackups,
+                onApply,
+                onApplyFullBackup,
+                onCancel: vi.fn(),
+            },
+        });
+
+        const fullBackupSelect = screen.getByLabelText("Full backup");
+        const fullBackupOption = within(fullBackupSelect).getByRole("option", { name: /12345678/ });
+        expect((fullBackupOption as HTMLOptionElement).value).toBe("full-run-12345678");
+        expect(fullBackupOption.textContent).toContain(new Date(processedAt).toLocaleString());
+        expect(fullBackupOption.textContent).not.toContain("full-run-");
+
+        await user.selectOptions(fullBackupSelect, "full-run-12345678");
+        await user.type(screen.getByPlaceholderText("folder/"), "restored/");
+        await user.click(screen.getByRole("button", { name: "Restore Full Backup" }));
+
+        await waitFor(() => expect(onApplyFullBackup).toHaveBeenCalledTimes(1));
+        expect(onApplyFullBackup).toHaveBeenCalledWith("full-run-12345678", "restored/");
+        expect(onApply).not.toHaveBeenCalled();
+    });
+
+    it("hides the full-run selector when no full backups exist", () => {
+        renderDialog();
+
+        expect(screen.queryByLabelText("Full backup")).toBeNull();
+        expect(screen.queryByRole("button", { name: "Restore Full Backup" })).toBeNull();
     });
 });

@@ -1,17 +1,17 @@
-import { Modal, Notice, TFile, stringifyYaml, type App } from "obsidian";
+import { Modal, Notice, TFile, type App } from "obsidian";
 import { mount, unmount } from "svelte";
-import { computeDigest } from "./util.ts";
 import { ProgressFragment } from "./ProgressFragment.ts";
 import { confirmWithMessage } from "./dialog.ts";
-import { type FileInfos } from "./types.ts";
 import type DiffZipBackupPlugin from "../main.ts";
+import type { BackupSession } from "../main.ts";
+import { planKeepBoth, type SyncVersion } from "./PreservingSync.ts";
 import SyncRemoteComponent from "./SyncRemote.svelte";
 import {
     buildSyncItems,
     type SyncItem,
     type SyncOperation,
 } from "./SyncPlanner.ts";
-import { executeFetch, executeSend } from "./SyncEngine.ts";
+import { executeFetch } from "./SyncEngine.ts";
 
 export type { SyncAction, SyncItem, SyncOperation } from "./SyncPlanner.ts";
 
@@ -27,6 +27,7 @@ const OP_ORDER: Record<SyncOperation, number> = {
 
 export class SyncRemoteDialog extends Modal {
     component?: ReturnType<typeof mount>;
+    private preview?: { session: BackupSession; local: ReadonlyMap<string, SyncVersion> };
 
     constructor(
         app: App,
@@ -48,58 +49,16 @@ export class SyncRemoteDialog extends Modal {
         contentEl.appendChild(progress.fragment);
 
         try {
-            // Step 1: Load remote TOC
-            const remoteToc: FileInfos = await this.plugin.loadTOC();
-
-            // Step 2: Scan local vault with full digest computation
+            const session = await this.plugin.openBackupSession();
+            const include = this.plugin.syncScope(session.target);
             progress.title = "Scanning local vault...";
-            const allFiles = await this.plugin.getAllFiles();
-            progress.total = allFiles.length + 5;
-            progress.value = 5;
-
-            const localFileMap = new Map<
-                string,
-                { digest: string; mtime: number }
-            >();
-            for (let i = 0; i < allFiles.length; i++) {
-                const file = allFiles[i];
-                progress.note = file;
-                progress.value = i + 5;
-
-                const localPath = this.plugin.vaultAccess.normalizePath(file);
-                const stat = await this.plugin.vaultAccess.stat(localPath);
-                const content =
-                    await this.plugin.vaultAccess.readBinary(localPath);
-                if (stat && content !== false) {
-                    const digest = await computeDigest(
-                        new Uint8Array(content),
-                    );
-                    localFileMap.set(file, { digest, mtime: stat.mtime });
-                }
-            }
-
-            // Step 3: Compute diff
-            progress.title = "Computing differences...";
-            progress.value = allFiles.length + 5;
-
-            const ignorePatterns: string[] = [];
-            if (!this.plugin.settings.includeHiddenFolder) {
-                ignorePatterns.push(
-                    "node_modules",
-                    ".git",
-                    this.plugin.app.vault.configDir + "/trash",
-                    this.plugin.app.vault.configDir + "/workspace.json",
-                    this.plugin.app.vault.configDir + "/workspace-mobile.json",
-                );
-            }
-
-            const items = buildSyncItems(remoteToc, localFileMap, {
-                destructiveDefaultsEnabled: this.plugin.settings.defaultDestructiveSyncActions,
-                pluginDir: this.plugin.manifest.dir ?? undefined,
-                ignoreHidden: !this.plugin.settings.includeHiddenFolder,
-                ignorePatterns,
+            const local = await this.plugin.scanSyncVault(include, (path) => { progress.note = path; });
+            const remote = Object.fromEntries(Object.entries(session.catalogue.toc).filter(([path]) => include(path)));
+            const items = buildSyncItems(remote, local, {
+                destructiveDefaultsEnabled: session.target.storage.settings.defaultDestructiveSyncActions,
                 mtimeToleranceMs: 2000,
             });
+            this.preview = { session, local };
             items.sort((a, b) => {
                 const oDiff = OP_ORDER[a.operation] - OP_ORDER[b.operation];
                 return oDiff !== 0 ? oDiff : a.filename.localeCompare(b.filename);
@@ -128,8 +87,10 @@ export class SyncRemoteDialog extends Modal {
     async applySync(items: SyncItem[]) {
         const fetchItems = items.filter((i) => i.action === "Fetch");
         const sendItems = items.filter((i) => i.action === "Send");
+        const conflicts = items.filter((i) => i.action === "Keep Both");
+        const preview = this.preview;
 
-        if (fetchItems.length === 0 && sendItems.length === 0) {
+        if (fetchItems.length === 0 && sendItems.length === 0 && conflicts.length === 0) {
             this.close();
             new Notice("No sync action selected.");
             return;
@@ -157,53 +118,40 @@ export class SyncRemoteDialog extends Modal {
 
         this.close();
 
-        let fetched = 0;
-        let sent = 0;
-
-        if (fetchItems.length > 0) {
-            const fetchResult = await this.applyFetch(fetchItems);
-            fetched = fetchResult.done;
-            if (fetchResult.failed.length > 0) {
-                const msg = `**${fetched - fetchResult.failed.length}** file(s) fetched successfully.\n\n**${fetchResult.failed.length}** file(s) failed:\n${fetchResult.failed.map((f) => `- ${f}`).join("\n")}\n\nSend phase was skipped because fetch failed.`;
-                await confirmWithMessage(
-                    this.plugin,
-                    "Sync stopped by fetch errors",
-                    msg,
-                    ["Close"],
-                    "Close",
-                );
-                return;
-            }
+        try {
+            await this.plugin.runExclusiveSync(async () => {
+                const session = preview?.session ?? await this.plugin.openBackupSession();
+                await session.catalogue.verify();
+                const fetched = fetchItems.length > 0 ? await this.applyFetch(fetchItems, session) : { done: 0, failed: [] };
+                if (fetched.failed.length > 0) {
+                    const names = fetched.failed.map((path) => `- ${path}`).join("\n");
+                    await confirmWithMessage(this.plugin, "Sync stopped by fetch errors",
+                        `${fetched.done} file(s) fetched.\n\nFailed to fetch:\n${names}`, ["Close"], "Close");
+                    return;
+                }
+                const copies: string[] = [];
+                if (conflicts.length > 0 && preview) {
+                    const plan = planKeepBoth(preview.local, session.catalogue.toc, conflicts.map((item) => item.filename));
+                    const result = await this.plugin.runPreservingPlan(plan, session);
+                    copies.push(...result.copies);
+                    if (result.held.length > 0) {
+                        new Notice(`Held for review: ${result.held.map(({ path }) => path).join(", ")}`);
+                    }
+                }
+                const sent = await this.applySend(sendItems, session);
+                const copyInfo = copies.length > 0 ? `\nConflict copies: ${copies.join(", ")}` : "";
+                new Notice(`Sync completed. Fetch: ${fetched.done}, Send: ${sent}.${copyInfo}`);
+            });
+        } catch (error) {
+            new Notice(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
         }
-
-        if (sendItems.length > 0) {
-            try {
-                sent = await this.applySend(sendItems);
-            } catch (e) {
-                new Notice(
-                    `Send phase failed: ${e instanceof Error ? e.message : String(e)}`,
-                );
-                return;
-            }
-        }
-
-        new Notice(
-            `Sync completed. Fetch: ${fetched} file(s), Send: ${sent} file(s).`,
-        );
     }
 
-    makeSyncZipName(batchIndex: number): string {
-        const today = new Date();
-        const secondsInDay =
-            ~~(today.getTime() / 1000 - today.getTimezoneOffset() * 60) % 86400;
-        return `${today.getFullYear()}-${today.getMonth() + 1}-${today.getDate()}-${secondsInDay}-sync-${batchIndex + 1}.zip`;
+    async applyFetch(fetchItems: SyncItem[], session?: BackupSession) {
+        return await this.plugin.runWhileAwake("selective-sync-fetch", () => this.applyFetchWithoutWakeLock(fetchItems, session));
     }
 
-    async applyFetch(fetchItems: SyncItem[]) {
-        return await this.plugin.runWhileAwake("selective-sync-fetch", () => this.applyFetchWithoutWakeLock(fetchItems));
-    }
-
-    private async applyFetchWithoutWakeLock(fetchItems: SyncItem[]) {
+    private async applyFetchWithoutWakeLock(fetchItems: SyncItem[], session?: BackupSession) {
         const totalOps = fetchItems.length;
         const progress = new ProgressFragment({
             title: "Mirroring remote...",
@@ -216,7 +164,7 @@ export class SyncRemoteDialog extends Modal {
 
         const result = await executeFetch(
             fetchItems,
-            { extract: (zipName, files) => this.plugin.extract(zipName, files) },
+            { extract: (zipName, files) => this.plugin.extractSyncFiles(zipName, files, session?.target) },
             {
                 deleteLocal: async (filename) => {
                     const abstractFile = this.app.vault.getAbstractFileByPath(filename);
@@ -241,29 +189,9 @@ export class SyncRemoteDialog extends Modal {
         return result;
     }
 
-    async applySend(sendItems: SyncItem[]) {
+    async applySend(sendItems: SyncItem[], session: BackupSession): Promise<number> {
         return await this.plugin.runWhileAwake("selective-sync-send", async () => {
-            const { sentCount, oversizedFiles } = await executeSend(
-                sendItems,
-                this.plugin.vaultAccess,
-                this.plugin.backups,
-                () => this.plugin.loadTOC(),
-                (i) => this.makeSyncZipName(i),
-                {
-                    backupFolder: this.plugin.backupFolder,
-                    sep: this.plugin.sep,
-                    maxFilesInZip: this.plugin.settings.maxFilesInZip,
-                    maxTotalSizeInZip:
-                        this.plugin.settings.maxTotalSizeInZip > 0
-                            ? this.plugin.settings.maxTotalSizeInZip * 1024 * 1024
-                            : 0,
-                    maxSize:
-                        this.plugin.settings.maxSize > 0
-                            ? this.plugin.settings.maxSize * 1024 * 1024
-                            : 0,
-                    serializeYaml: stringifyYaml,
-                },
-            );
+            const { sentCount, oversizedFiles } = await this.plugin.sendSyncFiles(sendItems, session);
             if (oversizedFiles.length > 0) {
                 new Notice(`Oversized files were placed in separate ZIPs: ${oversizedFiles.join(", ")}`);
             }

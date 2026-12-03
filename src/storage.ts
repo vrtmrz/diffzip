@@ -9,6 +9,7 @@ import { S3Bucket } from "./StorageAccessor/S3Bucket.ts";
 import type { StorageAccessor } from "./StorageAccessor/StorageAccessor.ts";
 import {
     StorageAccessorTypes,
+    type StorageAccessorHost,
     type StorageAccessorType,
 } from "./StorageAccessor/storage-accessor-types.ts";
 
@@ -36,7 +37,7 @@ export function getStorageTypeForVaultAccess(plugin: DiffZipBackupPlugin): Stora
 
 export function getStorageInstance(
     type: StorageAccessorType,
-    plugin: DiffZipBackupPlugin,
+    plugin: StorageAccessorHost,
     basePath?: string,
     isLocal?: boolean
 ): StorageAccessor {
