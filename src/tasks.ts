@@ -33,10 +33,38 @@ export type ArchivedBatch = {
     batchIndex: number;
     fileCount: number;
 };
-const TOC_PROGRESS_INTERVAL_MS = 333;
+const SCAN_PROGRESS_INTERVAL_MS = 200;
 const DIRECT_VAULT_CHECK_BATCH_SIZE = 4;
 const MAX_READ_AHEAD_FILES = 32;
 const MAX_READ_AHEAD_BYTES = 8 * 1024 * 1024;
+
+function showCheckingFile(progress: ProgressReporter, filename: string) {
+    const note = `Processing ${ellipsisMiddle(filename)}`;
+    if (note !== progress.note) {
+        progress.note = note;
+    }
+}
+
+function createScanProgress(progress: ProgressReporter, total: number) {
+    progress.total = total;
+    const progressStep = Math.max(1, Math.ceil(total / 100));
+    let checked = 0;
+    let reported = 0;
+    let nextReportAt = 0;
+
+    return (now: number, filename?: string) => {
+        checked++;
+        if (reported === 0 || checked === total || checked - reported >= progressStep || now >= nextReportAt) {
+            if (filename !== undefined) {
+                showCheckingFile(progress, filename);
+            }
+            progress.value = checked;
+            reported = checked;
+            nextReportAt = now + SCAN_PROGRESS_INTERVAL_MS;
+        }
+        return checked;
+    };
+}
 
 async function* detectMissingFiles(
     entries: [string, FileInfo][],
@@ -48,27 +76,17 @@ async function* detectMissingFiles(
     modifiedTime: number,
     onFileReady: (filename: string) => void,
 ): AsyncGenerator<TocUpdate, void, void> {
-    progress.total = entries.length;
+    const recordCheck = createScanProgress(progress, entries.length);
     // Normal vault lookups use Obsidian's in-memory index.
     const batchSize = vault.type === StorageAccessorTypes.DIRECT ? DIRECT_VAULT_CHECK_BATCH_SIZE : 1;
-    const progressStep = Math.max(1, Math.ceil(entries.length / 100));
-    let checkedEntries = 0;
-    let reportedEntries = 0;
-    let nextReportAt = performance.now() + TOC_PROGRESS_INTERVAL_MS;
-    let nextUiTurnAt = nextReportAt;
+    let nextUiTurnAt = performance.now() + SCAN_PROGRESS_INTERVAL_MS;
 
     const checkEntry = async ([filename, info]: [string, FileInfo]) => {
         const missing = !info.missing && !(await vault.isFileExists(vault.normalizePath(filename)));
         const now = performance.now();
-        checkedEntries++;
-        if (reportedEntries === 0 || checkedEntries === entries.length
-            || checkedEntries - reportedEntries >= progressStep || now >= nextReportAt) {
-            progress.value = checkedEntries;
-            reportedEntries = checkedEntries;
-            nextReportAt = now + TOC_PROGRESS_INTERVAL_MS;
-        }
+        const checkedEntries = recordCheck(now);
         if (now >= nextUiTurnAt && checkedEntries < entries.length) {
-            nextUiTurnAt = now + TOC_PROGRESS_INTERVAL_MS;
+            nextUiTurnAt = now + SCAN_PROGRESS_INTERVAL_MS;
             // Let the progress dialogue paint and handle cancellation during long scans.
             await delay(0);
         }
@@ -213,8 +231,9 @@ export async function* detectChangedFiles(
     const paths = allFiles.filter((path) =>
         !path.startsWith(backupFolder + sep) && !path.startsWith(settings.restoreFolder + sep)
     );
-    checkingProgress.total = paths.length;
+    const recordFileCheck = createScanProgress(checkingProgress, paths.length);
 
+    let startedChecking = false;
     let stopped = false;
     const throwIfStopped = () => {
         if (stopped) {
@@ -229,7 +248,10 @@ export async function* detectChangedFiles(
         let deferred = false;
         throwIfStopped();
         try {
-            checkingProgress.note = `Processing ${ellipsisMiddle(path)}`;
+            if (!startedChecking) {
+                showCheckingFile(checkingProgress, path);
+                startedChecking = true;
+            }
             const stat = await vaultAccess.stat(path);
             throwIfStopped();
             if (!stat) {
@@ -271,7 +293,7 @@ export async function* detectChangedFiles(
             return { filename: path, content: bytes, digest, mtime: stat.mtime, size: bytes.byteLength };
         } finally {
             if (!deferred) {
-                checkingProgress.value++;
+                recordFileCheck(performance.now(), path);
             }
         }
     };

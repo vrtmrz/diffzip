@@ -311,7 +311,7 @@ export default class DiffZipBackupPlugin extends Plugin {
         const controller = new AbortController();
         const progress = new ProgressFragment({ title: "Checking files", total: 0 });
         const dialog = new SyncProgressDialog(this.app, {
-            title: "Sync Remote Backup and Keep Both",
+            title: "Sync via Differential ZIP",
             content: progress.fragment,
             onCancel: () => controller.abort(),
         });

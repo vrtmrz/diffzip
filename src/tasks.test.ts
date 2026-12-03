@@ -65,6 +65,20 @@ function makeVault(
     };
 }
 
+async function withPerformanceNow(now: () => number, run: () => Promise<void>) {
+    const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", { configurable: true, value: now });
+    try {
+        await run();
+    } finally {
+        if (originalNow) {
+            Object.defineProperty(performance, "now", originalNow);
+        } else {
+            Reflect.deleteProperty(performance, "now");
+        }
+    }
+}
+
 function textBuffer(s: string): ArrayBuffer {
     return new TextEncoder().encode(s).buffer as ArrayBuffer;
 }
@@ -292,7 +306,7 @@ Deno.test("detectChangedFiles: checks the catalogue in order while limiting prog
     assert(updates.length <= 101, `expected at most 101 progress updates, saw ${updates.length}`);
 });
 
-Deno.test("detectChangedFiles: reports progress after 333 ms even below one percent", async () => {
+Deno.test("detectChangedFiles: reports progress after 200 ms even below one percent", async () => {
     const paths = Array.from({ length: 1000 }, (_, index) => `file-${index}.md`);
     const toc: FileInfos = Object.fromEntries(paths.map((path) => [path, tocEntry("stored-digest")]));
     const vault = makeVault({});
@@ -301,9 +315,9 @@ Deno.test("detectChangedFiles: reports progress after 333 ms even below one perc
     vault.isFileExists = async () => {
         checked++;
         if (checked === 2) {
-            now = 332;
+            now = 199;
         } else if (checked === 3) {
-            now = 333;
+            now = 200;
         }
         return true;
     };
@@ -314,23 +328,60 @@ Deno.test("detectChangedFiles: reports progress after 333 ms even below one perc
         set value(count) { updates.push(count); },
     };
 
-    const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
-    Object.defineProperty(performance, "now", { configurable: true, value: () => now });
-    try {
+    await withPerformanceNow(() => now, async () => {
         await collect(detectChangedFiles(
             false, false, progress, mockProgress(), () => {},
             toc, [], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
         ));
-    } finally {
-        if (originalNow) {
-            Object.defineProperty(performance, "now", originalNow);
-        } else {
-            Reflect.deleteProperty(performance, "now");
-        }
-    }
+    });
 
     assertEquals(updates.slice(0, 3), [1, 3, 13], "report on time or count from the previous update");
     assertEquals(updates.at(-1), paths.length, "completion reports every examined entry");
+});
+
+Deno.test("detectChangedFiles: limits progress updates for file contents", async () => {
+    const paths = Array.from({ length: 1000 }, (_, index) => `file-${index}.md`);
+    const content = textBuffer("contents");
+    const vault = makeVault(Object.fromEntries(paths.map((path) => [path, { content, mtime: today.getTime() }])));
+    const updates: number[] = [];
+    const notes: string[] = [];
+    const progress: ProgressReporter = {
+        ...mockProgress(),
+        get value() { return updates.at(-1) ?? 0; },
+        set value(count) { updates.push(count); },
+        get note() { return notes.at(-1) ?? ""; },
+        set note(text) { notes.push(text); },
+    };
+    let now = 0;
+    let checked = 0;
+    const stat = vault.stat;
+    vault.stat = async (path) => {
+        checked++;
+        if (checked === 1) {
+            assertEquals(progress.note, "Processing file-0.md", "show the first path before reading");
+        } else if (checked === 2) {
+            now = 199;
+        } else if (checked === 3) {
+            now = 200;
+        }
+        return await stat(path);
+    };
+
+    await withPerformanceNow(() => now, async () => {
+        const files = await collect(detectChangedFiles(
+            false, false, mockProgress(), progress, () => {},
+            {}, paths, vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today, "full",
+        ));
+        assertEquals(files.map((file) => file.filename), paths, "check every file in Vault order");
+    });
+
+    assertEquals(progress.total, paths.length, "count every eligible file");
+    assertEquals(updates.slice(0, 3), [1, 3, 13], "report on time or count from the previous update");
+    assertEquals(notes.slice(0, 3), ["Processing file-0.md", "Processing file-2.md", "Processing file-12.md"],
+        "sample the file name at the same cadence as the count");
+    assertEquals(updates.at(-1), paths.length, "report completion even below the next threshold");
+    assertEquals(notes.at(-1), "Processing file-999.md", "show the last checked file");
+    assertEquals(notes.length, updates.length, "avoid rewriting the note for intermediate files");
 });
 
 Deno.test("detectChangedFiles: bounds direct vault checks and emits deletions in catalogue order", async () => {
