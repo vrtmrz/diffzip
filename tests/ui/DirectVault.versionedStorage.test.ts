@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 const normalizePathMock = vi.hoisted(() => vi.fn((path: string) => path));
@@ -69,8 +70,10 @@ function createStorage(
     };
     if (options.nativeFileSystem) {
         Object.assign(adapter, {
+            path: posix,
             getFullPath: (path: string) => "/vault/" + path,
             fsPromises: {
+                realpath: async (path: string) => path,
                 open: async (path: string, flags: string) => {
                     const relativePath = path.slice("/vault/".length);
                     if (flags === "wx" && files.has(relativePath)) {
@@ -216,7 +219,7 @@ describe("DirectVault versioned TOC storage", () => {
         );
     });
 
-    it("rejects a different desktop adapter updating the same physical TOC while publication is in progress", async () => {
+    it("checks a second desktop adapter revision after the first adapter publishes", async () => {
         const options: MemoryAdapterOptions = { nativeFileSystem: true };
         const { storage, files } = createStorage("", options);
         const other = createStorage("", { nativeFileSystem: true }, files).storage;
@@ -234,17 +237,19 @@ describe("DirectVault versioned TOC storage", () => {
             await renameGate;
         };
         const publishing = storage.writeVersionedTOC(path, arrayBuffer("published history"), revision);
+        let completion: Promise<unknown> = publishing;
         try {
             await Promise.race([renameStarted, publishing]);
-            await expect(other.writeVersionedTOC(path, arrayBuffer("racing history"), revision))
-                .rejects.toThrow("existing lock file");
+            const racing = other.writeVersionedTOC(path, arrayBuffer("racing history"), revision);
+            completion = Promise.all([publishing, expect(racing).rejects.toThrow("changed after it was read")]);
+
+            await Promise.race([completion, new Promise<void>((resolve) => setTimeout(resolve, 0))]);
+            expect([...files.keys()].some((name) => name.endsWith(".diffzip-lock"))).toBe(false);
         } finally {
             allowRename();
-            await publishing;
+            await completion;
         }
 
-        await expect(other.writeVersionedTOC(path, arrayBuffer("stale history"), revision))
-            .rejects.toThrow("changed after it was read");
         const saved = await other.readVersionedTOC(path);
         expect(new TextDecoder().decode(saved.content ?? undefined)).toBe("published history");
         expect([...files.keys()]).toEqual([path]);

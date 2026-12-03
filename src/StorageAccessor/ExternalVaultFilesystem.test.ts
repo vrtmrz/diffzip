@@ -1,5 +1,7 @@
 // eslint-disable-next-line import/no-nodejs-modules -- Electron file reads return Node Buffers.
 import { Buffer } from "node:buffer";
+// eslint-disable-next-line import/no-nodejs-modules -- Match the desktop adapter's path API.
+import { posix } from "node:path";
 import { ExternalVaultFilesystem } from "./ExternalVaultFilesystem.ts";
 import type { StorageAccessorHost } from "./storage-accessor-types.ts";
 
@@ -36,10 +38,9 @@ async function assertRejects(operation: Promise<unknown>, expectedText: string) 
 }
 
 type MemoryFsOptions = {
-    holdLockWrite?: {
-        started: () => void;
-        wait: Promise<void>;
-    };
+    beforeRename?: () => Promise<void>;
+    canonicalPath?: (path: string) => string;
+    readPaths?: string[];
     failRead?: Error;
     failRename?: boolean;
     renameCalls?: Array<[string, string]>;
@@ -49,60 +50,58 @@ function createExternalStorage(
     files: Map<string, Uint8Array<ArrayBuffer>>,
     options: MemoryFsOptions = {},
 ): { storage: ExternalVaultFilesystem; files: Map<string, Uint8Array<ArrayBuffer>> } {
+    const resolvePath = (path: string) => options.canonicalPath?.(path) ?? path;
     const fsPromises = {
+        realpath: async (path: string) => resolvePath(path),
         mkdir: async (_path: string, _options: { recursive: true }) => undefined,
         open: async (path: string, flags: string) => {
-            if (flags === "wx" && files.has(path)) throw errorWithCode("EEXIST");
-            files.set(path, new Uint8Array());
+            const target = resolvePath(path);
+            if (flags === "wx" && files.has(target)) throw errorWithCode("EEXIST");
+            files.set(target, new Uint8Array());
             return {
                 writeFile: async (data: string | Uint8Array<ArrayBuffer>) => {
-                    if (path.endsWith(".diffzip-lock") && options.holdLockWrite) {
-                        options.holdLockWrite.started();
-                        await options.holdLockWrite.wait;
-                    }
                     const value = typeof data === "string" ? new TextEncoder().encode(data) : data;
-                    files.set(path, new Uint8Array(value));
+                    files.set(target, new Uint8Array(value));
                 },
                 close: async () => undefined,
             };
         },
         writeFile: async (path: string, data: Uint8Array<ArrayBuffer>) => {
-            files.set(path, new Uint8Array(data));
+            files.set(resolvePath(path), new Uint8Array(data));
         },
         readFile: async (path: string) => {
+            options.readPaths?.push(path);
             if (options.failRead) throw options.failRead;
-            const data = files.get(path);
+            const data = files.get(resolvePath(path));
             if (data === undefined) throw errorWithCode("ENOENT");
             return new Uint8Array(data);
         },
         rename: async (oldPath: string, newPath: string) => {
             options.renameCalls?.push([oldPath, newPath]);
+            await options.beforeRename?.();
             if (options.failRename) throw new Error("rename failed");
-            const data = files.get(oldPath);
+            const source = resolvePath(oldPath);
+            const data = files.get(source);
             if (data === undefined) throw errorWithCode("ENOENT");
-            files.set(newPath, new Uint8Array(data));
-            files.delete(oldPath);
+            files.set(resolvePath(newPath), new Uint8Array(data));
+            files.delete(source);
         },
         stat: async (path: string) => {
-            if (!files.has(path)) throw errorWithCode("ENOENT");
+            if (!files.has(resolvePath(path))) throw errorWithCode("ENOENT");
             return {
                 isDirectory: () => false,
                 isFile: () => true,
             };
         },
         rm: async (path: string, _options: { force: true }) => {
-            files.delete(path);
+            files.delete(resolvePath(path));
         },
     };
     const plugin = {
         app: {
             vault: {
                 adapter: {
-                    path: {
-                        sep: "/",
-                        normalize: (path: string) => path,
-                        resolve: (...paths: string[]) => paths.join("/"),
-                    },
+                    path: posix,
                     basePath: "/vault",
                     fsPromises,
                 },
@@ -149,45 +148,68 @@ Deno.test("ExternalVaultFilesystem: treats only ENOENT as absence", async () => 
     await assertRejects(failed.storage.readVersionedTOC(path), "EACCES");
 });
 
-Deno.test("ExternalVaultFilesystem: does not remove a lock owned by another writer", async () => {
+Deno.test("ExternalVaultFilesystem: publishes with a legacy lock file present", async () => {
     const path = "/vault/data/toc.json";
-    const files = new Map<string, Uint8Array<ArrayBuffer>>();
-    files.set(path + ".diffzip-lock", new TextEncoder().encode("other-writer"));
+    const lockPath = path + ".diffzip-lock";
+    const files = new Map([[path, new Uint8Array(arrayBuffer("old"))], [lockPath, new Uint8Array(arrayBuffer("old-lock"))]]);
     const { storage } = createExternalStorage(files);
+    const { revision } = await storage.readVersionedTOC(path);
 
-    await assertRejects(storage.writeVersionedTOC(path, arrayBuffer("next"), null), "existing lock file");
-    assertEquals(
-        new TextDecoder().decode(files.get(path + ".diffzip-lock")),
-        "other-writer",
-        "A failed lock acquisition must not delete another writer's lock",
-    );
-    assertEquals(files.has(path), false, "A blocked publication must not write the TOC");
+    await storage.writeVersionedTOC(path, arrayBuffer("next"), revision);
+
+    const { content } = await storage.readVersionedTOC(path);
+    assertEquals(new TextDecoder().decode(content ?? undefined), "next", "The TOC should be published");
+    assertEquals(new TextDecoder().decode(files.get(lockPath)), "old-lock", "The legacy file should remain untouched");
 });
 
-Deno.test("ExternalVaultFilesystem: rejects interleaving while a writer holds the lock", async () => {
-    let signalLockWrite = () => {};
-    let releaseLockWrite = () => {};
-    const lockWriteStarted = new Promise<void>((resolve) => {
-        signalLockWrite = resolve;
+Deno.test("ExternalVaultFilesystem: serialises writers using different paths to the same TOC", async () => {
+    let signalRename = () => {};
+    let allowRename = () => {};
+    const renameStarted = new Promise<void>((resolve) => {
+        signalRename = resolve;
     });
-    const lockWriteGate = new Promise<void>((resolve) => {
-        releaseLockWrite = resolve;
+    const renameGate = new Promise<void>((resolve) => {
+        allowRename = resolve;
     });
     const path = "/vault/data/toc.json";
+    const alias = "/alias/toc.json";
     const files = new Map<string, Uint8Array<ArrayBuffer>>();
     const { storage } = createExternalStorage(files, {
-        holdLockWrite: { started: signalLockWrite, wait: lockWriteGate },
+        beforeRename: () => {
+            signalRename();
+            return renameGate;
+        },
+    });
+    const readPaths: string[] = [];
+    const { storage: other } = createExternalStorage(files, {
+        canonicalPath: (path) => path.replace(/^\/alias(?=\/|$)/, "/vault/data"),
+        readPaths,
     });
 
     const first = storage.writeVersionedTOC(path, arrayBuffer("first"), null);
-    await lockWriteStarted;
-    await assertRejects(storage.writeVersionedTOC(path, arrayBuffer("second"), null), "existing lock file");
-    assertEquals(files.has(path + ".diffzip-lock"), true, "The active writer's lock should remain");
+    let completion: Promise<unknown> = first;
+    try {
+        await Promise.race([renameStarted, first]);
+        const second = other.writeVersionedTOC(alias, arrayBuffer("second"), null);
+        completion = Promise.all([first, assertRejects(second, "changed after it was read")]);
 
-    releaseLockWrite();
-    await first;
-    assertEquals([...new Uint8Array(files.get(path)!)], [...new TextEncoder().encode("first")], "The first writer should publish");
-    assertEquals(files.has(path + ".diffzip-lock"), false, "The writer should release its own lock");
+        await Promise.race([completion, new Promise<void>((resolve) => setTimeout(resolve, 0))]);
+        assertEquals(readPaths, [], "The second writer should wait before checking the revision");
+        assertEquals(
+            [...files.keys()].some((name) => name.endsWith(".diffzip-lock")),
+            false,
+            "The first writer should use only a temporary replacement file",
+        );
+    } finally {
+        allowRename();
+        await completion;
+    }
+
+    const saved = await other.readVersionedTOC(alias);
+    assertEquals(new TextDecoder().decode(saved.content ?? undefined), "first", "The first write should survive");
+    await other.writeVersionedTOC(alias, arrayBuffer("first and second"), saved.revision);
+    assertEquals(new TextDecoder().decode(files.get(path)), "first and second", "A fresh write should succeed");
+    assertEquals([...files.keys()], [path], "Only the published TOC should remain");
 });
 
 Deno.test("ExternalVaultFilesystem: compares revisions and keeps the live TOC on replacement failure", async () => {
@@ -209,8 +231,10 @@ Deno.test("ExternalVaultFilesystem: compares revisions and keeps the live TOC on
     await assertRejects(storage.writeVersionedTOC(path, arrayBuffer("new"), current.revision), "rename failed");
     assertEquals([...files.get(path)!], before, "A failed rename should preserve the live TOC");
     assertEquals([...files.keys()].some((name) => name.endsWith(".tmp")), false, "Failed replacement should remove its stage");
-    assertEquals(files.has(path + ".diffzip-lock"), false, "Failed replacement should release its lock");
-
     const [stagedPath, targetPath] = renameCalls[0];
-    assertEquals(stagedPath.slice(0, stagedPath.lastIndexOf("/")), targetPath.slice(0, targetPath.lastIndexOf("/")), "Replacement should use a same-directory stage");
+    assertEquals(posix.dirname(stagedPath), posix.dirname(targetPath), "Replacement should use a same-directory stage");
+
+    options.failRename = false;
+    await storage.writeVersionedTOC(path, arrayBuffer("new"), current.revision);
+    assertEquals(new TextDecoder().decode(files.get(path)), "new", "The next writer should proceed after a failure");
 });

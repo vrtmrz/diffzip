@@ -1,6 +1,6 @@
 import { normalizePath, type DataAdapter, type Stat } from "obsidian";
 import { StorageAccessor } from "./StorageAccessor.ts";
-import { readTOCFile, replaceTOCFile, withTOCFileLock, type TOCFileSystem } from "./TOCFileSystem.ts";
+import { readTOCFile, replaceTOCFile, withTOCWriteLock, type TOCFileSystem, type TOCPathAPI } from "./TOCFileSystem.ts";
 import { FileType, StorageAccessorTypes } from "./storage-accessor-types.ts";
 import {
     readRecoverableVaultTOC,
@@ -12,6 +12,7 @@ import { toArrayBuffer } from "../util.ts";
 type NativeTOCFile = {
     path: string;
     fs: TOCFileSystem;
+    pathAPI: TOCPathAPI;
 };
 
 const pathWriteQueues = new WeakMap<object, Map<string, Promise<void>>>();
@@ -20,21 +21,26 @@ function getNativeTOCFile(adapter: DataAdapter, path: string): NativeTOCFile | n
     const candidate = adapter as unknown as {
         getFullPath?: (path: string) => string;
         fsPromises?: TOCFileSystem;
+        path?: TOCPathAPI;
     };
-    const fsPromises = candidate.fsPromises;
+    const { fsPromises, path: pathAPI } = candidate;
     if (
         typeof candidate.getFullPath !== "function" ||
         !fsPromises ||
         typeof fsPromises.open !== "function" ||
         typeof fsPromises.readFile !== "function" ||
         typeof fsPromises.rename !== "function" ||
-        typeof fsPromises.rm !== "function"
+        typeof fsPromises.rm !== "function" ||
+        typeof fsPromises.realpath !== "function" ||
+        typeof pathAPI?.dirname !== "function" ||
+        typeof pathAPI.basename !== "function"
     ) {
         return null;
     }
     return {
         path: candidate.getFullPath(path),
         fs: fsPromises,
+        pathAPI,
     };
 }
 
@@ -136,7 +142,7 @@ export class DirectVault extends StorageAccessor {
             const native = getNativeTOCFile(adapter, path);
             const publish = () => this.publishTOC(adapter, path, data, revision, native);
             if (native) {
-                await withTOCFileLock(native.fs, native.path, publish);
+                await withTOCWriteLock(native.fs, native.pathAPI, native.path, publish);
             } else {
                 await publish();
             }

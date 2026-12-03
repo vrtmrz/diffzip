@@ -1,10 +1,10 @@
 import type { Stat } from "obsidian";
 import { StorageAccessor } from "./StorageAccessor.ts";
 import { FileType, StorageAccessorTypes } from "./storage-accessor-types.ts";
-import { readTOCFile, replaceTOCFile, withTOCFileLock, type TOCFileSystem } from "./TOCFileSystem.ts";
+import { readTOCFile, replaceTOCFile, withTOCWriteLock, type TOCFileSystem, type TOCPathAPI } from "./TOCFileSystem.ts";
 import { toArrayBuffer } from "../util.ts";
 
-type DesktopPathAPI = {
+type DesktopPathAPI = TOCPathAPI & {
     sep: string;
     normalize: (path: string) => string;
     resolve: (...paths: string[]) => string;
@@ -80,7 +80,7 @@ export class ExternalVaultFilesystem extends StorageAccessor {
     override async writeVersionedTOC(path: string, data: ArrayBuffer, revision: string | null): Promise<void> {
         await this.ensureDirectory(path);
         const fs = this.fsPromises;
-        await withTOCFileLock(fs, path, async () => {
+        await withTOCWriteLock(fs, this.desktopAdapter.path, path, async () => {
             const current = await readTOCFile(fs, path);
             await this.verifyTOCRevision(current, revision);
             const stored = await this.encodeBinaryForStorage(data);
