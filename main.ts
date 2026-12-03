@@ -373,14 +373,14 @@ export default class DiffZipBackupPlugin extends Plugin {
         }
     }
 
-    async loadTOC() {
+    async loadTOC({ storage, folder }: BackupTarget = { storage: this.backups, folder: this.backupFolder }) {
         let toc = {} as FileInfos;
-        const tocFilePath = this.backups.normalizePath(`${this.backupFolder}${this.sep}${InfoFile}`);
-        const tocExist = await this.backups.isFileExists(tocFilePath);
+        const tocFilePath = storage.normalizePath(`${folder}${storage.sep}${InfoFile}`);
+        const tocExist = await storage.isFileExists(tocFilePath);
         if (tocExist) {
             this.logWrite(`Loading Backup information`, "proc-index");
             try {
-                const tocBin = await this.backups.readTOC(tocFilePath);
+                const tocBin = await storage.readTOC(tocFilePath);
                 if (tocBin == null || tocBin === false) {
                     this.logMessage(`LOAD ERROR: Could not read Backup information`, "proc-index");
                     return {};
@@ -632,6 +632,60 @@ export default class DiffZipBackupPlugin extends Plugin {
         }
     }
 
+    private async isRestoreCatalogueDestination(path: string, { storage, folder }: BackupTarget): Promise<boolean> {
+        if (storage.type === StorageAccessorTypes.S3) {
+            return false;
+        }
+        const destination = this.vaultAccess.normalizePath(path);
+        const filename = destination.slice(destination.lastIndexOf("/") + 1);
+        if (filename.toLowerCase() !== InfoFile) {
+            return false;
+        }
+        // Compare the final destination so a same-named note can be restored elsewhere.
+        const catalogue = storage.normalizePath(`${folder}${storage.sep}${InfoFile}`);
+        const adapter = this.app.vault.adapter as {
+            getFullPath?: (path: string) => string;
+            fsPromises?: { realpath(path: string): Promise<string> };
+        };
+        const external = storage.type === StorageAccessorTypes.EXTERNAL;
+        if (typeof adapter.getFullPath !== "function") {
+            return !external && destination === catalogue;
+        }
+        const destinationPath = adapter.getFullPath(destination);
+        const cataloguePath = external ? catalogue : adapter.getFullPath(catalogue);
+        if (destinationPath === cataloguePath) {
+            return true;
+        }
+
+        const fs = adapter.fsPromises;
+        if (typeof fs?.realpath !== "function") {
+            return false;
+        }
+        const [resolvedDestination, resolvedCatalogue] = await Promise.all([
+            fs.realpath(destinationPath).catch(() => undefined),
+            fs.realpath(cataloguePath).catch(() => undefined),
+        ]);
+        return resolvedDestination !== undefined && resolvedDestination === resolvedCatalogue;
+    }
+
+    private async skipRestoreCatalogue(path: string, target: BackupTarget): Promise<boolean> {
+        if (!(await this.isRestoreCatalogueDestination(path, target))) {
+            return false;
+        }
+        this.logMessage("Skipped the backup catalogue during restore.", "proc-restore-catalogue");
+        return true;
+    }
+
+    private async excludeRestoreCatalogue(files: readonly string[], prefix: string, target: BackupTarget): Promise<string[]> {
+        const restorable: string[] = [];
+        for (const file of files) {
+            if (!(await this.skipRestoreCatalogue(prefix + file, target))) {
+                restorable.push(file);
+            }
+        }
+        return restorable;
+    }
+
     async extractSyncFiles(zipFile: string, files: string[], target?: BackupTarget): Promise<void> {
         await this.extractWithoutWakeLock(zipFile, files, undefined, "", target);
     }
@@ -645,9 +699,19 @@ export default class DiffZipBackupPlugin extends Plugin {
         restoreAs: string | undefined = undefined,
         restorePrefix: string = ""
     ): Promise<void> {
-        return await this.runWhileAwake("archive-restore", () =>
-            this.extractWithoutWakeLock(zipFile, extractFiles, restoreAs, restorePrefix)
-        );
+        const target = this.captureBackupTarget();
+        await this.runWhileAwake("archive-restore", async () => {
+            let files = extractFiles;
+            if (Array.isArray(files)) {
+                files = await this.excludeRestoreCatalogue(files, restorePrefix, target);
+                if (files.length === 0) {
+                    return;
+                }
+            } else if (await this.skipRestoreCatalogue(restoreAs ?? files, target)) {
+                return;
+            }
+            await this.extractWithoutWakeLock(zipFile, files, restoreAs, restorePrefix, target);
+        });
     }
 
     private async extractWithoutWakeLock(
@@ -943,8 +1007,7 @@ export default class DiffZipBackupPlugin extends Plugin {
         const { target, catalogue } = await this.openBackupSession();
         const filesByZip = planFullRestore(catalogue.toc, id);
         const files = Array.from(filesByZip.values()).flat();
-        const processFileCount = files.length;
-        if (processFileCount === 0) {
+        if (files.length === 0) {
             this.logMessage("The selected full backup could not be found.");
             return;
         }
@@ -955,8 +1018,16 @@ export default class DiffZipBackupPlugin extends Plugin {
         }
         const restorePrefix = directory ? `${directory}/` : "";
         const digests = new Map<string, string>();
+        let processFileCount = 0;
         for (const [zipName, paths] of filesByZip) {
-            for (const path of paths) {
+            const restorable = await this.excludeRestoreCatalogue(paths, restorePrefix, target);
+            if (restorable.length === 0) {
+                filesByZip.delete(zipName);
+                continue;
+            }
+            filesByZip.set(zipName, restorable);
+            processFileCount += restorable.length;
+            for (const path of restorable) {
                 const history = catalogue.toc[path].history.find((entry) =>
                     entry.fullBackupId === id && entry.zipName === zipName && !entry.missing
                 );
@@ -966,6 +1037,9 @@ export default class DiffZipBackupPlugin extends Plugin {
                 }
                 digests.set(path, history.digest);
             }
+        }
+        if (processFileCount === 0) {
+            return;
         }
         if (await confirmRestore(this.ui, { processFileCount, filesByZip, deleteMissing: false, deletingFiles: [] })) {
             try {
@@ -984,8 +1058,9 @@ export default class DiffZipBackupPlugin extends Plugin {
         fileFilter: Record<string, number> | undefined = undefined,
         prefix: string = ""
     ): Promise<void> {
+        const target = this.captureBackupTarget();
         const { deletingFiles, processFileCount, zipFileMap } = await this.runWhileAwake("archive-restore", () =>
-            this.planVaultRestore(onlyNew, deleteMissing, fileFilter, prefix)
+            this.planVaultRestore(onlyNew, deleteMissing, fileFilter, prefix, target)
         );
         if (processFileCount == 0 && deletingFiles.length == 0) {
             this.logMessage(`Nothing to restore`);
@@ -997,17 +1072,20 @@ export default class DiffZipBackupPlugin extends Plugin {
             this.logMessage(`Cancelled`);
             return;
         }
-        await this.runWhileAwake("archive-restore", () => this.executeVaultRestore(zipFileMap, deletingFiles, prefix));
+        await this.runWhileAwake("archive-restore", () =>
+            this.executeVaultRestore(zipFileMap, deletingFiles, prefix, target)
+        );
     }
 
     private async planVaultRestore(
         onlyNew: boolean,
         deleteMissing: boolean,
         fileFilter: Record<string, number> | undefined,
-        prefix: string
+        prefix: string,
+        target: BackupTarget
     ) {
         this.logMessage(`Checking backup information...`);
-        const files = await this.loadTOC();
+        const files = await this.loadTOC(target);
         // const latestZipMap = new Map<string, string>();
         const zipFileMap = new Map<string, string[]>();
         const thisPluginDir = this.manifest.dir;
@@ -1042,6 +1120,9 @@ export default class DiffZipBackupPlugin extends Plugin {
             const selectedRevisionMissing = latest.missing === true;
             const zipName = latest.zipName;
             const localFileName = this.vaultAccess.normalizePath(`${prefix}${filename}`);
+            if (await this.skipRestoreCatalogue(localFileName, target)) {
+                continue;
+            }
             const localStat = await this.vaultAccess.stat(localFileName);
             if (localStat) {
                 if (selectedRevisionMissing) {
@@ -1091,7 +1172,7 @@ export default class DiffZipBackupPlugin extends Plugin {
         zipFileMap: ReadonlyMap<string, string[]>,
         deletingFiles: readonly string[],
         prefix: string,
-        target?: BackupTarget,
+        target: BackupTarget,
         expectedDigests?: ReadonlyMap<string, string>,
     ): Promise<void> {
         for (const [zipName, files] of zipFileMap) {

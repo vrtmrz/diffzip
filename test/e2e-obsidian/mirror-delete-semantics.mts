@@ -1,3 +1,6 @@
+import { join } from "node:path";
+import type { App } from "obsidian";
+import type { FileInfos } from "../../src/types.ts";
 import { withObsidianPage } from "@vrtmrz/obsidian-test-session";
 import type { Page } from "playwright";
 import {
@@ -363,8 +366,8 @@ async function observeFailureSemantics(testSession: DiffZipTestSession): Promise
         const extractionFailures = await page.evaluate(
             async ({ pluginId, probePath, probeZip }) => {
                 interface RestorePlugin {
-                    backups: {
-                        readBinary(path: string): Promise<ArrayBuffer | false>;
+                    captureBackupTarget(): {
+                        storage: { readBinary(path: string): Promise<ArrayBuffer | false> };
                     };
                     extract(zipName: string, files: string | string[]): Promise<void>;
                     vaultAccess: {
@@ -390,15 +393,20 @@ async function observeFailureSemantics(testSession: DiffZipTestSession): Promise
                     missingEntryRejected = true;
                 }
 
-                const originalReadBinary = plugin.backups.readBinary;
-                plugin.backups.readBinary = async () => false;
+                const captureBackupTarget = plugin.captureBackupTarget;
+                plugin.captureBackupTarget = () => {
+                    const target = captureBackupTarget.call(plugin);
+                    target.storage.readBinary = async () => false;
+                    return target;
+                };
                 let readFailureRejected = false;
                 try {
                     await plugin.extract(probeZip, [probePath]);
                 } catch {
                     readFailureRejected = true;
+                } finally {
+                    plugin.captureBackupTarget = captureBackupTarget;
                 }
-                plugin.backups.readBinary = originalReadBinary;
 
                 const originalWriteBinary = plugin.vaultAccess.writeBinary;
                 plugin.vaultAccess.writeBinary = async () => false;
@@ -477,7 +485,108 @@ async function verifyMirrorDeleteSemantics(testSession: DiffZipTestSession): Pro
     });
 }
 
+async function verifyRestorePreservesCatalogue(): Promise<void> {
+    const testSession = await startDiffZipTestSession({ restorePlan: "none" });
+    try {
+        await withObsidianPage(testSession.session.remoteDebuggingPort, async (page) => {
+            await page.evaluate(async ({ pluginId, backupPath }) => {
+                interface RestorePlugin {
+                    settings: { desktopFolderEnabled: boolean; BackupFolderDesktop: string };
+                    ui: { confirmAction(options: { message: string }, id?: string): Promise<string> };
+                    createFullBackup(): Promise<void>;
+                    createZip(verbosity: boolean): Promise<void>;
+                    loadTOC(): Promise<FileInfos>;
+                    restoreFullBackup(id: string, prefix: string): Promise<void>;
+                    restoreVault(onlyNew: boolean, deleteMissing: boolean, filter: undefined, prefix: string): Promise<void>;
+                    extract(zip: string, file: string, restoreAs: string): Promise<void>;
+                }
+                const { app } = globalThis as typeof globalThis & {
+                    app: Pick<App, "vault"> & { plugins: { plugins: Record<string, RestorePlugin> } };
+                };
+                const plugin = app.plugins.plugins[pluginId];
+                const vault = app.vault;
+                const destination = "backup/backupinfo.md";
+                const noteContent = "A Vault note with the catalogue filename";
+                const catalogueNamedNote = await vault.create("backupinfo.md", noteContent);
+                const otherNote = await vault.create("restore-fixture.md", "Contents to restore");
+                const originalUi = plugin.ui;
+                const confirmations: string[] = [];
+                plugin.ui = {
+                    ...originalUi,
+                    async confirmAction({ message }, id) {
+                        if (id === "create-full-backup") {
+                            return "create";
+                        }
+                        confirmations.push(message);
+                        return "restore";
+                    },
+                };
+
+                try {
+                    await plugin.createFullBackup();
+                    const toc = await plugin.loadTOC();
+                    const entry = toc["backupinfo.md"]?.history.find(({ fullBackupId }) => fullBackupId);
+                    if (!entry?.fullBackupId) throw new Error("The full backup did not record the catalogue-named note");
+                    const originalCatalogue = await vault.adapter.read(destination);
+
+                    await plugin.restoreFullBackup(entry.fullBackupId, "backup/");
+                    if (await vault.adapter.read(destination) !== originalCatalogue) {
+                        throw new Error("Full restore overwrote the live backup catalogue");
+                    }
+                    if (confirmations.at(-1)?.includes("backupinfo.md")) {
+                        throw new Error("The full restore confirmation included the protected catalogue");
+                    }
+                    if (await vault.adapter.read("backup/restore-fixture.md") !== "Contents to restore") {
+                        throw new Error("Skipping the catalogue prevented another file from restoring");
+                    }
+
+                    await plugin.restoreFullBackup(entry.fullBackupId, "restored/");
+                    if (await vault.adapter.read("restored/backupinfo.md") !== noteContent) {
+                        throw new Error("Full restore skipped an ordinary note with the catalogue filename");
+                    }
+
+                    await plugin.extract(entry.zipName, "backupinfo.md", destination);
+                    if (await vault.adapter.read(destination) !== originalCatalogue) {
+                        throw new Error("Single-file restore overwrote the live backup catalogue");
+                    }
+
+                    plugin.settings.BackupFolderDesktop = backupPath;
+                    plugin.settings.desktopFolderEnabled = true;
+                    await vault.adapter.write("backup/restore-fixture.md", "Changed destination");
+                    await plugin.restoreVault(false, false, undefined, "backup/");
+                    if (await vault.adapter.read(destination) !== originalCatalogue) {
+                        throw new Error("Restore from a desktop folder overwrote the live backup catalogue");
+                    }
+                    if (confirmations.at(-1)?.includes("backupinfo.md") ||
+                        await vault.adapter.read("backup/restore-fixture.md") !== "Contents to restore") {
+                        throw new Error("The desktop restore did not limit the plan to the other file");
+                    }
+                    plugin.settings.desktopFolderEnabled = false;
+
+                    await vault.delete(catalogueNamedNote, true);
+                    await vault.delete(otherNote, true);
+                    await plugin.createZip(false);
+                    const catalogueWithDeletions = await vault.adapter.read(destination);
+                    await plugin.restoreVault(false, true, undefined, "backup/");
+                    if (!await vault.adapter.exists(destination) || await vault.adapter.read(destination) !== catalogueWithDeletions) {
+                        throw new Error("A deletion record removed the live backup catalogue");
+                    }
+                    if (confirmations.at(-1)?.includes("backupinfo.md") || await vault.adapter.exists("backup/restore-fixture.md")) {
+                        throw new Error("The restore did not limit deletion to the other file");
+                    }
+                } finally {
+                    plugin.ui = originalUi;
+                }
+            }, { pluginId: DIFFZIP_PLUGIN_ID, backupPath: join(testSession.vault.path, "backup") });
+        });
+    } finally {
+        await stopDiffZipTestSession(testSession);
+    }
+}
+
+
 async function main(): Promise<void> {
+    await verifyRestorePreservesCatalogue();
     const failures: string[] = [];
     let historySession: DiffZipTestSession | undefined;
     let failureSession: DiffZipTestSession | undefined;
@@ -528,7 +637,7 @@ async function main(): Promise<void> {
 
         largeSession = await startDiffZipTestSession({ restorePlan: "large" });
         await verifyMirrorDeleteSemantics(largeSession);
-        console.log("DiffZip mirror delete semantics passed in real Obsidian");
+        console.log("DiffZip mirror delete semantics and catalogue protection passed in real Obsidian");
     } finally {
         if (historySession) await stopDiffZipTestSession(historySession);
         if (failureSession) await stopDiffZipTestSession(failureSession);
