@@ -325,7 +325,9 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
     const plan = planPreservingSync(await scanLocal(io), io.remote, new Map());
     const events: string[] = [];
     const result = await executePreservingSync(plan, io.remote, io, {
-        onProgress: (event) => events.push(event.path ? `${event.stage}:${event.path}` : event.stage),
+        onProgress: (event) => events.push(
+            event.stage === "pull" ? `pull:${event.completed}/${event.total}` : event.stage
+        ),
     });
 
     assertEquals(
@@ -346,8 +348,13 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
         ["download.md", "upload.md"],
         "Only converged paths advance the common hashes"
     );
+    assertEquals(
+        events.filter((event) => event.startsWith("pull:")),
+        ["pull:0/1", "pull:1/1"],
+        "Pull progress should advance from zero to the verified file count"
+    );
     assert(
-        events.indexOf("pull:download.md") < events.indexOf("push:upload.md"),
+        events.indexOf("pull:1/1") < events.indexOf("push"),
         "Ordinary pulls should complete before pushes"
     );
 });
@@ -360,10 +367,16 @@ Deno.test("a failed pull stops before any push", async () => {
     io.corruptRemote("download.md", zipName, "corrupt-content");
     const plan = planPreservingSync(await scanLocal(io), io.remote, new Map());
 
+    const completed: number[] = [];
     await assertRejects(
-        () => executePreservingSync(plan, io.remote, io),
+        () => executePreservingSync(plan, io.remote, io, {
+            onProgress: (event) => {
+                if (event.stage === "pull") completed.push(event.completed);
+            },
+        }),
         "Corrupt pull bytes should fail before publication"
     );
+    assertEquals(completed, [0], "A failed pull should not advance the count");
     assertEquals(io.pushes.length, 0, "Push phase must not start after a pull failure");
     assertEquals(io.remote["upload.md"], undefined, "Failed pull must leave unrelated local-only content unpublished");
 });

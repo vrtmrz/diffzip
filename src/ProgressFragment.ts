@@ -84,6 +84,7 @@ export class ProgressFragment {
      */
     _isCollapsed: boolean = false;
     private indeterminateBar = false;
+    private readonly showInitialNumeric: boolean;
 
     /**
      * Returns true if the progress UI is currently shown.
@@ -225,7 +226,7 @@ export class ProgressFragment {
                 this.computeMaxWidth();
                 return;
             }
-            if (this.isStarted) {
+            if (this.isStarted || (this.showInitialNumeric && !this.indeterminateBar && this.total > 0)) {
                 this._numericStatusEl.textContent = this._formatNumeric
                     ? this._formatNumeric(this._value, this._total, this.isCancelled)
                     : `${this._value} / ${this._total}`;
@@ -290,12 +291,13 @@ export class ProgressFragment {
      * Constructs a new ProgressFragment.
      * @param options - Initialisation options for value, total, title, and callbacks.
      */
-    constructor({ value = 0, total = 0, title = "", onComplete, onCancel, onReady, onProgress, formatNumeric }: {
+    constructor({ value = 0, total = 0, title = "", onComplete, onCancel, onReady, onProgress, formatNumeric, showInitialNumeric = false }: {
         value?: number; total?: number; title?: string;
         onComplete?: () => void; onCancel?: () => void;
         onReady?: (fragment: DocumentFragment) => void;
         onProgress?: () => void;
         formatNumeric?: (value: number, total: number, isCancelled: boolean) => string;
+        showInitialNumeric?: boolean;
 
     }) {
         this._value = value ?? 0;
@@ -306,6 +308,7 @@ export class ProgressFragment {
         this._onReady = onReady;
         this._onProgress = onProgress;
         this._formatNumeric = formatNumeric;
+        this.showInitialNumeric = showInitialNumeric;
         this._fragment = this.constructFragment();
         this.__isApplying = true;
         this.applyProperties();

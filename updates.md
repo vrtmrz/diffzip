@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- The progress bar now advances as DiffZip checks vault files in both sync workflows. Sync without file selection also shows activity while transferring files.
+- The progress bar now advances as DiffZip checks vault files in both sync workflows. Sync without file selection shows the number of files pulled and displays activity during the push.
 
 ### Improved
 

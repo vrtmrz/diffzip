@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { withObsidianPage } from "@vrtmrz/obsidian-test-session";
 import type { App, Command } from "obsidian";
@@ -21,6 +21,10 @@ interface ScanProgress {
     indeterminate: boolean;
 }
 
+type PullProgress = Pick<ScanProgress, "completed" | "total" | "indeterminate" | "note"> & {
+    label: string | null;
+};
+
 interface SyncProgressTestWindow {
     app: {
         vault: App["vault"];
@@ -34,6 +38,7 @@ interface SyncProgressTestWindow {
         };
     };
     diffZipProgress: ScanProgress[];
+    diffZipPullProgress: PullProgress[];
 }
 
 const paths = ["preview-one.md", "preview-two.md"];
@@ -48,8 +53,9 @@ async function assertScanProgress(page: Page, title: string) {
 
 const testSession = await startDiffZipTestSession({ restorePlan: "none" });
 try {
-    const backup = join(testSession.vault.path, "preview-backup");
-    await mkdir(backup);
+    const destinations = join(testSession.vault.path, ".sync-progress-backups");
+    const backup = join(destinations, "preview");
+    await mkdir(backup, { recursive: true });
     await withObsidianPage(testSession.session.remoteDebuggingPort, async (page) => {
         const commandNames = await page.evaluate((pluginId) => {
             const root = globalThis as unknown as SyncProgressTestWindow;
@@ -119,7 +125,66 @@ try {
         const pushing = observed.filter(({ title }) => title === "Push");
         assert(pushing.length > 0 && pushing.every(({ indeterminate }) => indeterminate));
         assert.equal(await dialog.locator(".diffzip-progress-bar").isVisible(), false);
-        console.log("Both sync commands showed 0/2 and 1/2 during the vault scan. The automatic sync showed activity during the push and hid the bar on completion.");
+        await dialog.getByRole("button", { name: "Close", exact: true }).click();
+
+        const pullBackup = join(destinations, "pull");
+        await rename(backup, pullBackup);
+        const pullObserver = await page.evaluateHandle(async ({ pluginId, paths, pullBackup }) => {
+            const root = globalThis as unknown as SyncProgressTestWindow;
+            for (const path of paths) {
+                const file = root.app.vault.getFileByPath(path);
+                if (!file) throw new Error(`Missing test file: ${path}`);
+                await root.app.vault.delete(file);
+            }
+            root.app.plugins.plugins[pluginId].settings.BackupFolderDesktop = pullBackup;
+            root.diffZipPullProgress = [];
+            const observer = new MutationObserver(() => {
+                const modal = document.querySelector(".diffzip-sync-progress-dialog");
+                const bar = modal?.querySelector<HTMLProgressElement>(".diffzip-progress-bar");
+                const title = modal?.querySelector(".diffzip-progress-title")?.textContent;
+                if (bar && title === "Pull") {
+                    root.diffZipPullProgress.push({
+                        label: modal?.querySelector(".diffzip-progress-numeric")?.textContent ?? null,
+                        note: modal?.querySelector(".diffzip-progress-note")?.textContent ?? null,
+                        completed: bar.value,
+                        total: bar.max,
+                        indeterminate: bar.position === -1,
+                    });
+                }
+            });
+            observer.observe(document.body, {
+                childList: true,
+                attributes: true,
+                attributeFilter: ["value", "max"],
+                subtree: true,
+            });
+            if (!root.app.commands.executeCommandById(`${pluginId}:sync-remote-keep-both`)) {
+                observer.disconnect();
+                throw new Error("Sync Remote Backup (Keep Both) is unavailable");
+            }
+            return observer;
+        }, { pluginId: DIFFZIP_PLUGIN_ID, paths, pullBackup });
+
+        try {
+            const outcome = dialog.locator(".diffzip-sync-progress-message").filter({
+                hasText: /^Sync (completed|failed|stopped)/,
+            });
+            await outcome.waitFor({ timeout: 12_000 });
+            assert.equal(await outcome.textContent(), "Sync completed. Pulled 2, pushed 0.");
+            const pulls = await page.evaluate(() => (globalThis as unknown as SyncProgressTestWindow).diffZipPullProgress);
+            assert.deepEqual([...new Set(pulls.map(({ completed }) => completed))], [0, 1, 2]);
+            for (const { completed, total, label, indeterminate } of pulls) {
+                assert.equal(total, 2);
+                assert.equal(label, `${completed} / 2`);
+                assert.equal(indeterminate, false);
+            }
+            assert.deepEqual([...new Set(pulls.map(({ note }) => note))], paths);
+            assert.equal(await dialog.locator(".diffzip-progress-bar").isVisible(), false);
+        } finally {
+            await pullObserver.evaluate((observer) => observer.disconnect());
+            await pullObserver.dispose();
+        }
+        console.log("Both sync commands kept their IDs, and automatic sync showed completed file counts during Pull and activity during Push.");
     });
 } finally {
     await stopDiffZipTestSession(testSession);

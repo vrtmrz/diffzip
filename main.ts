@@ -48,6 +48,15 @@ import { createDiffZipWakeLock, runWithDiffZipWakeLock, type DiffZipWakeLockLabe
 type BackupTarget = { storage: StorageAccessor; folder: string };
 export type BackupSession = { target: BackupTarget; catalogue: BackupCatalogue };
 
+const preservingSyncProgressTitles = {
+    verify: "Verifying files",
+    "read-local": "Verifying files",
+    "read-remote": "Checking backup files",
+    copy: "Saving conflict copies",
+    push: "Push",
+    replace: "Applying remote files",
+} satisfies Record<Exclude<PreservingSyncProgress["stage"], "pull" | "complete">, string>;
+
 function syncDestinationKey({ storage, folder }: BackupTarget): string {
     return JSON.stringify(storage.type === StorageAccessorTypes.S3
         ? [storage.type, storage.settings.endPoint, storage.settings.bucket, storage.normalizePath(folder)]
@@ -348,7 +357,7 @@ export default class DiffZipBackupPlugin extends Plugin {
 
     private async syncAutomatically() {
         const controller = new AbortController();
-        const progress = new ProgressFragment({ title: "Checking files" });
+        const progress = new ProgressFragment({ title: "Checking files", showInitialNumeric: true });
         progress.indeterminate = true;
         const dialog = new SyncProgressDialog(this.app, {
             title: "Sync via Differential ZIP",
@@ -383,13 +392,22 @@ export default class DiffZipBackupPlugin extends Plugin {
                 progress.indeterminate = true;
                 progress.note = "";
                 const plan = planPreservingSync(local, session.catalogue.toc, common, include);
-                const result = await this.runPreservingPlan(plan, session, ({ stage, path }) => {
-                    progress.title = stage === "push" ? "Push" : stage === "replace" ? "Applying remote files" : "Pull";
-                    if (path) {
-                        progress.note = path;
-                        if (stage === "copy") {
-                            copies.add(path);
-                        }
+                const result = await this.runPreservingPlan(plan, session, (event) => {
+                    if (event.stage === "complete") {
+                        return;
+                    }
+                    if (event.stage === "pull") {
+                        progress.title = "Pull";
+                        progress.total = event.total;
+                        progress.value = event.completed;
+                        progress.indeterminate = false;
+                    } else {
+                        progress.indeterminate = true;
+                        progress.title = preservingSyncProgressTitles[event.stage];
+                    }
+                    progress.note = event.path ?? "";
+                    if (event.stage === "copy") {
+                        copies.add(event.path);
                     }
                 }, controller.signal, (note) => {
                     progress.title = "Push";
