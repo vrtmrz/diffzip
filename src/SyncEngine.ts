@@ -120,6 +120,8 @@ export async function executeFetch(
 
 // ── executeSend ────────────────────────────────────────────────────
 
+export type SendProgress = (note: string, publishedFiles: number) => void;
+
 export type SendResult = {
     sentCount: number;
     oversizedFiles: string[];
@@ -132,10 +134,12 @@ export async function executeSend(
     loadToc: () => Promise<TocMap>,
     makeZipName: (batchIndex: number) => string,
     options: SyncEngineOptions,
-    onProgress?: (note: string) => void,
+    onProgress?: SendProgress,
 ): Promise<SendResult> {
     const oversizedFiles: string[] = [];
     let missingCount = 0;
+    let publishedFiles = 0;
+    const reportProgress = (note: string) => onProgress?.(note, publishedFiles);
     const serializeYaml = options.serializeYaml ?? JSON.stringify;
     let toc = await loadToc();
 
@@ -184,7 +188,7 @@ export async function executeSend(
                 ...batch.files.map(({ filename, digest, mtime }): TocUpdate => ({ kind: "file", filename, digest, mtime })),
             ], zipName, Date.now());
             toc = nextToc;
-            onProgress?.(`Compressing ${zipName}`);
+            reportProgress(`Compressing ${zipName}`);
             const files: ArchiveInput[] = [
                 ...batch.files,
                 {
@@ -204,9 +208,9 @@ export async function executeSend(
     const result = await writeBackupBatches(
         packSendBatches(),
         async ({ zipName, zipData }) => {
-            writtenFiles = await writeSendArchive(zipName, zipData, backup, options, onProgress);
+            writtenFiles = await writeSendArchive(zipName, zipData, backup, options, reportProgress);
         },
-        async (nextToc) => {
+        async (nextToc, totalFiles) => {
             options.throwIfCancelled?.();
             if (options.publishToc) {
                 await options.publishToc(nextToc);
@@ -218,6 +222,8 @@ export async function executeSend(
                 }
             }
             publishedBatches++;
+            publishedFiles = totalFiles;
+            reportProgress("Backup catalogue updated");
         },
         "per-batch",
     ).catch((error: unknown) => {

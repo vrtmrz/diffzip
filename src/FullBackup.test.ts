@@ -117,15 +117,15 @@ Deno.test("writeBackupBatches publishes a whole-run TOC only after all ZIPs succ
         async (batch) => {
             events.push("write:" + batch.zipName);
         },
-        async (toc) => {
-            events.push("publish:" + Object.keys(toc).join(","));
+        async (toc, totalFiles) => {
+            events.push(`publish:${Object.keys(toc).join(",")}:${totalFiles}`);
         },
         "whole-run"
     );
 
     assertEquals(
         events,
-        ["write:first.zip", "write:second.zip", "publish:first.md,second.md"],
+        ["write:first.zip", "write:second.zip", "publish:first.md,second.md:5"],
         "final TOC publishes once"
     );
     assertEquals(result, { totalBatches: 2, totalFiles: 5 }, "write result totals");
@@ -140,19 +140,19 @@ Deno.test("writeBackupBatches publishes each differential batch after its ZIP", 
     const events: string[] = [];
 
     await writeBackupBatches(
-        fromItems([archivedBatch("first.zip", 0, 1, firstToc), archivedBatch("second.zip", 1, 1, secondToc)]),
+        fromItems([archivedBatch("first.zip", 0, 1, firstToc), archivedBatch("second.zip", 1, 2, secondToc)]),
         async (batch) => {
             events.push("write:" + batch.zipName);
         },
-        async (toc) => {
-            events.push("publish:" + Object.keys(toc).join(","));
+        async (toc, totalFiles) => {
+            events.push(`publish:${Object.keys(toc).join(",")}:${totalFiles}`);
         },
         "per-batch"
     );
 
     assertEquals(
         events,
-        ["write:first.zip", "publish:first", "write:second.zip", "publish:first,second"],
+        ["write:first.zip", "publish:first:1", "write:second.zip", "publish:first,second:3"],
         "each TOC follows its ZIP"
     );
 });

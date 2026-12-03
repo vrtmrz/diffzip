@@ -300,10 +300,107 @@
 
 .diffzip-sync-progress-buttons {
     display: flex;
+    flex-wrap: wrap;
+    gap: 0.5em;
     justify-content: flex-end;
     /* Room for the button focus ring so it stays inside the dialog */
     padding-right: 3px;
     padding-bottom: 3px;
+}
+
+.diffzip-sync-review {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    border-top: 1px solid var(--background-modifier-border);
+    padding-top: 8px;
+}
+
+.diffzip-sync-review h2 {
+    margin: 0;
+    font-size: 1em;
+}
+
+.diffzip-sync-review-counts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.diffzip-sync-review-count {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    min-width: 0;
+}
+
+.diffzip-sync-review-count-value {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.diffzip-sync-review-deleted-local {
+    color: var(--text-muted);
+    font-size: 0.9em;
+}
+
+.diffzip-sync-review-list {
+    max-height: min(38vh, 20rem);
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 4px;
+}
+
+.diffzip-sync-review-section + .diffzip-sync-review-section {
+    border-top: 1px solid var(--background-modifier-border);
+}
+
+.diffzip-sync-review-section-title {
+    position: sticky;
+    top: 0;
+    padding: 6px 8px;
+    background: var(--background-secondary);
+    font-weight: var(--font-semibold);
+}
+
+.diffzip-sync-review-items {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.diffzip-sync-review-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.diffzip-sync-review-item:last-child {
+    border-bottom: 0;
+}
+
+.diffzip-sync-review-path {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.diffzip-sync-review-reason {
+    color: var(--text-muted);
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.diffzip-sync-review-status {
+    min-height: 1.2em;
+    color: var(--text-muted);
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
 }
 
 /* Generic progress fragment */

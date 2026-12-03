@@ -1,6 +1,6 @@
 {
     "name": "diffzip",
-    "version": "0.1.15",
+    "version": "0.1.17",
     "packageManager": "npm@10.9.4",
     "description": "Differential ZIP Backup",
     "main": "main.js",
@@ -16,6 +16,8 @@
         "test:e2e:obsidian:restore-confirmation": "npm run build && tsx test/e2e-obsidian/restore-confirmation.mts",
         "test:e2e:obsidian:legacy-folder-restore": "npm run build && tsx test/e2e-obsidian/legacy-folder-restore.mts",
         "test:e2e:obsidian:mirror-delete-semantics": "npm run build && tsx test/e2e-obsidian/mirror-delete-semantics.mts",
+        "test:e2e:obsidian:sync-remote-deletions": "npm run build && node test/e2e-obsidian/sync-remote-deletions.mts",
+        "test:e2e:obsidian:sync-progress": "npm run build && node test/e2e-obsidian/sync-progress.mts",
         "test:e2e:obsidian:rustfs": "npm run build && node test/e2e-obsidian/rustfs.mts",
         "test:e2e:obsidian:wake-lock": "npm run build && tsx test/e2e-obsidian/wake-lock.mts",
         "version": "node version-bump.mjs && git add manifest.json versions.json",

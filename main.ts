@@ -34,11 +34,12 @@ import { readBackupArchive, readBackupMember } from "./src/BackupArchive.ts";
 import { createArchiveWorker } from "./src/ArchiveWorkerClient.ts";
 import archiveWorkerSource from "diffzip:archive-worker";
 import { checkSyncCancellation, createSyncVault, isVaultFilePath } from "./src/SyncVault.ts";
-import { executeSend, PartialSendError, type SendItem } from "./src/SyncEngine.ts";
+import { executeSend, PartialSendError, type SendItem, type SendProgress } from "./src/SyncEngine.ts";
 import {
     executePreservingSync, planPreservingSync,
-    type PreservingSyncPlan, type PreservingSyncProgress, type SyncVersion,
+    type PreservingSyncPlan, type PreservingSyncProgress, type PreservingSyncRemoteDeletion, type SyncVersion,
 } from "./src/PreservingSync.ts";
+import { applyRemoteSyncDeletions, confirmRemoteDeletions, createSyncDeletionReview } from "./src/SyncRemoteDeletions.ts";
 import { delay } from "octagonal-wheels/promises";
 import { createObsidianUi, type UiInteractions } from "@vrtmrz/obsidian-plugin-kit/ui";
 import { confirmRestore } from "./src/restoreConfirmation.ts";
@@ -46,6 +47,22 @@ import { createDiffZipWakeLock, runWithDiffZipWakeLock, type DiffZipWakeLockLabe
 
 type BackupTarget = { storage: StorageAccessor; folder: string };
 export type BackupSession = { target: BackupTarget; catalogue: BackupCatalogue };
+
+const preservingSyncProgressTitles = {
+    verify: "Verifying files",
+    pull: "Pull",
+    copy: "Preparing conflict copies",
+    "verify-push": "Verifying files to push",
+    push: "Push",
+    replace: "Applying remote files",
+    "verify-published": "Verifying published files",
+} satisfies Record<PreservingSyncProgress["stage"], string>;
+
+function syncDestinationKey({ storage, folder }: BackupTarget): string {
+    return JSON.stringify(storage.type === StorageAccessorTypes.S3
+        ? [storage.type, storage.settings.endPoint, storage.settings.bucket, storage.normalizePath(folder)]
+        : [storage.type, storage.normalizePath(folder)]);
+}
 
 function positiveMebibytes(value: number): number {
     return Number.isFinite(value) && value > 0 ? value * 1024 * 1024 : 0;
@@ -205,15 +222,19 @@ export default class DiffZipBackupPlugin extends Plugin {
             (settings.includeHiddenFolder || !path.split("/").some((part) => part.startsWith(".")));
     }
 
-    async scanSyncVault(include: (path: string) => boolean, report?: (path: string) => void, signal?: AbortSignal) {
+    async scanSyncVault(
+        include: (path: string) => boolean,
+        report?: (path: string, completed: number, total: number) => void,
+        signal?: AbortSignal,
+    ) {
         const vault = createSyncVault(this.app, this.vaultAccess);
         const versions = new Map<string, SyncVersion>();
-        for (const path of await this.getAllFiles()) {
+        const allFiles = await this.getAllFiles();
+        checkSyncCancellation(signal);
+        const files = allFiles.filter(include);
+        for (const [completed, path] of files.entries()) {
             checkSyncCancellation(signal);
-            if (!include(path)) {
-                continue;
-            }
-            report?.(path);
+            report?.(path, completed, files.length);
             const file = await vault.readLocal(path);
             if (file === null) {
                 throw new Error(`Local file disappeared during scanning: ${path}`);
@@ -226,7 +247,7 @@ export default class DiffZipBackupPlugin extends Plugin {
     async sendSyncFiles(
         items: readonly SendItem[],
         session: BackupSession,
-        progress?: (note: string) => void,
+        progress?: SendProgress,
         signal?: AbortSignal,
         vault = this.vaultAccess,
     ) {
@@ -275,18 +296,17 @@ export default class DiffZipBackupPlugin extends Plugin {
         session: BackupSession,
         onProgress?: (event: PreservingSyncProgress) => void,
         signal?: AbortSignal,
-        onPushProgress?: (note: string) => void,
     ) {
         const { target, catalogue } = session;
         const vault = this.vaultAccess;
         return await executePreservingSync(plan, catalogue.toc, {
             ...createSyncVault(this.app, vault),
             readRemote: (path, archive) => readBackupMember(target.storage, target.folder, archive, path),
-            push: async (versions) => {
+            push: async (versions, reportProgress) => {
                 await this.sendSyncFiles(
                     versions.map(({ path, digest }) => ({ filename: path, expectedDigest: digest })),
                     session,
-                    onPushProgress,
+                    reportProgress,
                     signal,
                     vault,
                 );
@@ -307,9 +327,38 @@ export default class DiffZipBackupPlugin extends Plugin {
         }
     }
 
+    private async applyRemoteDeletionReview(
+        candidates: readonly PreservingSyncRemoteDeletion[],
+        session: BackupSession,
+        signal: AbortSignal,
+    ) {
+        if (signal.aborted) {
+            return undefined;
+        }
+        const confirmed = await confirmRemoteDeletions(this.ui, candidates);
+        if (!confirmed || signal.aborted) {
+            return undefined;
+        }
+        return await this.runExclusiveSync(async () => {
+            const target = this.captureBackupTarget();
+            return await applyRemoteSyncDeletions(candidates, {
+                app: this.app,
+                vault: this.vaultAccess,
+                includes: this.syncScope(target),
+                verifyBackup: async () => {
+                    if (syncDestinationKey(target) !== syncDestinationKey(session.target)) {
+                        throw new Error("The backup destination changed. Run sync again to review deletions.");
+                    }
+                    await session.catalogue.verify();
+                },
+            }, signal);
+        });
+    }
+
     private async syncAutomatically() {
         const controller = new AbortController();
-        const progress = new ProgressFragment({ title: "Checking files", total: 0 });
+        const progress = new ProgressFragment({ title: "Checking files", showInitialNumeric: true });
+        progress.indeterminate = true;
         const dialog = new SyncProgressDialog(this.app, {
             title: "Sync via Differential ZIP",
             content: progress.fragment,
@@ -321,11 +370,7 @@ export default class DiffZipBackupPlugin extends Plugin {
             await this.runExclusiveSync(async () => {
                 const session = await this.openBackupSession();
                 const include = this.syncScope(session.target);
-                const { storage, folder } = session.target;
-                const destination = storage.type === StorageAccessorTypes.S3
-                    ? [storage.type, storage.settings.endPoint, storage.settings.bucket, storage.normalizePath(folder)]
-                    : [storage.type, storage.normalizePath(folder)];
-                const id = await computeDigest(new TextEncoder().encode(JSON.stringify(destination)));
+                const id = await computeDigest(new TextEncoder().encode(syncDestinationKey(session.target)));
                 const baselineKey = `${this.manifest.id}:sync-baseline:${id}`;
                 const stored: unknown = this.app.loadLocalStorage(baselineKey);
                 const common = new Map<string, string>();
@@ -336,32 +381,44 @@ export default class DiffZipBackupPlugin extends Plugin {
                         }
                     }
                 }
-                const local = await this.scanSyncVault(include, (path) => { progress.note = path; }, controller.signal);
-                const plan = planPreservingSync(local, session.catalogue.toc, common, include);
-                const result = await this.runPreservingPlan(plan, session, ({ stage, path }) => {
-                    progress.title = stage === "push" ? "Push" : stage === "replace" ? "Applying remote files" : "Pull";
-                    if (path) {
-                        progress.note = path;
-                        if (stage === "copy") {
-                            copies.add(path);
-                        }
+                const local = await this.scanSyncVault(include, (path, completed, total) => {
+                    if (completed === 0) {
+                        progress.total = total;
+                        progress.indeterminate = false;
                     }
-                }, controller.signal, (note) => {
-                    progress.title = "Push";
-                    progress.note = note;
-                });
+                    progress.note = path;
+                    progress.value = completed;
+                }, controller.signal);
+                const plan = planPreservingSync(local, session.catalogue.toc, common, include);
+                const result = await this.runPreservingPlan(plan, session, (event) => {
+                    const title = preservingSyncProgressTitles[event.stage];
+                    if (progress.title !== title) {
+                        progress.title = title;
+                        progress.total = event.total;
+                        progress.indeterminate = false;
+                    }
+                    if (progress.value !== event.completed) {
+                        progress.value = event.completed;
+                    }
+                    const note = event.note ?? "";
+                    if (progress.note !== note) {
+                        progress.note = note;
+                    }
+                    if (event.conflictCopy) {
+                        copies.add(event.conflictCopy);
+                    }
+                }, controller.signal);
                 for (const [path, digest] of result.common) {
                     common.set(path, digest);
                 }
                 this.app.saveLocalStorage(baselineKey, Object.fromEntries(common));
                 const summary = [`Sync completed. Pulled ${result.pulled.length}, pushed ${result.pushed.length}.`];
-                if (result.held.length > 0) {
-                    summary.push(`Held for review (${result.held.length}): ${result.held.map(({ path }) => path).join(", ")}`);
-                }
                 if (result.copies.length > 0) {
                     summary.push(`Conflict copies: ${result.copies.join(", ")}`);
                 }
-                dialog.finish(summary.join("\n"));
+                const review = createSyncDeletionReview(result.held,
+                    (candidates, signal) => this.applyRemoteDeletionReview(candidates, session, signal));
+                dialog.finish(summary.join("\n"), review);
             });
         } catch (error) {
             const committed = error instanceof PartialSendError ? ` Published ZIP batches: ${error.publishedBatches}.` : "";
@@ -370,6 +427,8 @@ export default class DiffZipBackupPlugin extends Plugin {
                 : `Sync failed: ${error instanceof Error ? error.message : String(error)}`;
             const saved = copies.size > 0 ? `\nConflict copies: ${Array.from(copies).join(", ")}` : "";
             dialog.finish(message + saved);
+        } finally {
+            progress.collapsed = true;
         }
     }
 
@@ -1242,12 +1301,12 @@ export default class DiffZipBackupPlugin extends Plugin {
         });
         this.addCommand({
             id: "check-and-mirror-remote",
-            name: "Sync Remote Backup",
+            name: "Sync Remote Backup (Review Changes)",
             callback: openSyncDialog,
         });
         this.addCommand({
             id: "sync-remote-keep-both",
-            name: "Sync Remote Backup and Keep Both",
+            name: "Sync Remote Backup (Keep Both)",
             callback: async () => {
                 if (hasRemoteStorage()) {
                     await this.syncAutomatically();

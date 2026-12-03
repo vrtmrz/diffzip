@@ -427,6 +427,7 @@ Deno.test("executeSend: writeTOC failure rolls back written ZIP files", async ()
     const backup = new MemoryBackup();
     backup.failWriteTOC = true;
 
+    const counts: number[] = [];
     let thrown: Error | undefined;
     try {
         await executeSend(
@@ -434,6 +435,7 @@ Deno.test("executeSend: writeTOC failure rolls back written ZIP files", async ()
             async () => ({}),
             makeZipName,
             defaultOptions,
+            (_note, publishedFiles) => counts.push(publishedFiles),
         );
     } catch (e) {
         thrown = e as Error;
@@ -443,6 +445,7 @@ Deno.test("executeSend: writeTOC failure rolls back written ZIP files", async ()
     assert(thrown!.message.includes("TOC update failed"), "error should mention TOC update failure");
     assertEquals(backup.bins.size, 0, "Written ZIP should be rolled back when TOC write fails");
     assertEquals(backup.deleted.length, 1, "Written ZIP should be deleted during rollback");
+    assertEquals([...new Set(counts)], [0], "A ZIP is incomplete until the catalogue is published");
 });
 
 Deno.test("executeSend compresses the next ZIP during upload and publishes catalogues in order", async () => {
@@ -497,6 +500,7 @@ Deno.test("executeSend reports the published prefix after a later compression fa
     const backup = new MemoryBackup();
     vault.addFile("first.md", "first", BASE_MTIME);
     vault.addFile("second.md", "second", BASE_MTIME);
+    const counts: number[] = [];
     const result = await executeSend([sendItem("first.md"), sendItem("second.md")], vault, backup, async () => ({}),
         (index) => `archive-${index}.zip`, {
             ...defaultOptions,
@@ -507,8 +511,9 @@ Deno.test("executeSend reports the published prefix after a later compression fa
                 }
                 return Promise.resolve(new Uint8Array([1, 2, 3]));
             },
-        }).then(() => null, (error: unknown) => error);
+        }, (_note, publishedFiles) => counts.push(publishedFiles)).then(() => null, (error: unknown) => error);
     assert(result instanceof PartialSendError && result.publishedBatches === 1, "The first ZIP publication must be reported");
+    assertEquals([...new Set(counts)], [0, 1], "Only files in the published prefix count");
     const published = backup.toc;
     if (published === null) {
         throw new Error("The first catalogue should remain published");

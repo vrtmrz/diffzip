@@ -30,11 +30,15 @@ export type SameVersion = {
     version: SyncVersion;
 };
 
-export type PreservingSyncHoldReason = "deletion" | "unavailable";
-
-export type PreservingSyncHold = {
+export type PreservingSyncRemoteDeletion = {
     path: string;
-    reason: PreservingSyncHoldReason;
+    reason: "remote-deletion";
+    expectedLocalDigest: string;
+};
+
+export type PreservingSyncHold = PreservingSyncRemoteDeletion | {
+    path: string;
+    reason: "unavailable" | "missing-from-backup" | "missing-from-vault" | "local-edit" | "no-common-version";
 };
 
 export type PreservingSyncPlan = {
@@ -46,8 +50,11 @@ export type PreservingSyncPlan = {
 };
 
 export type PreservingSyncProgress = {
-    stage: "verify" | "read-local" | "read-remote" | "copy" | "push" | "pull" | "replace" | "complete";
-    path?: string;
+    stage: "verify" | "pull" | "copy" | "verify-push" | "push" | "replace" | "verify-published";
+    completed: number;
+    total: number;
+    note?: string;
+    conflictCopy?: string;
 };
 
 export type PreservingSyncIO = {
@@ -55,7 +62,7 @@ export type PreservingSyncIO = {
     readRemote(path: string, zipName: string): Promise<ArrayBuffer>;
     createLocal(path: string, data: ArrayBuffer, mtime: number): Promise<boolean>;
     replaceLocal(path: string, expectedDigest: string | null, data: ArrayBuffer, mtime: number): Promise<void>;
-    push(versions: readonly PushVersion[]): Promise<void>;
+    push(versions: readonly PushVersion[], onProgress?: (note: string, publishedFiles: number) => void): Promise<void>;
     verifyRemote(): Promise<void>;
 };
 
@@ -158,7 +165,14 @@ export function planPreservingSync(
         const commonDigest = common.get(path);
 
         if (state.kind === "deleted") {
-            plan.holds.push({ path, reason: "deletion" });
+            if (!localVersion) {
+                continue;
+            }
+            if (localVersion.digest === commonDigest) {
+                plan.holds.push({ path, reason: "remote-deletion", expectedLocalDigest: localVersion.digest });
+            } else {
+                plan.holds.push({ path, reason: commonDigest === undefined ? "no-common-version" : "local-edit" });
+            }
             continue;
         }
 
@@ -169,7 +183,7 @@ export function planPreservingSync(
 
         if (state.kind === "absent") {
             if (wasSeen) {
-                plan.holds.push({ path, reason: "deletion" });
+                plan.holds.push({ path, reason: "missing-from-backup" });
             } else if (localVersion) {
                 plan.pushes.push({ path, ...copyVersion(localVersion) });
             }
@@ -177,7 +191,7 @@ export function planPreservingSync(
         }
 
         if (wasSeen && !localVersion) {
-            plan.holds.push({ path, reason: "deletion" });
+            plan.holds.push({ path, reason: "missing-from-vault" });
             continue;
         }
 
@@ -241,7 +255,7 @@ export function planKeepBoth(
         const localVersion = local.get(path);
         const state = remoteState(remote, path);
         if (state.kind === "deleted") {
-            plan.holds.push({ path, reason: "deletion" });
+            plan.holds.push({ path, reason: "no-common-version" });
         } else if (state.kind !== "active" || !localVersion) {
             plan.holds.push({ path, reason: "unavailable" });
         } else if (localVersion.digest === state.version.digest) {
@@ -264,12 +278,13 @@ function abortIfNeeded(signal?: AbortSignal): void {
     }
 }
 
-function emitProgress(
+function reportStage(
     options: ExecutePreservingSyncOptions | undefined,
     stage: PreservingSyncProgress["stage"],
-    path?: string
-): void {
-    options?.onProgress?.(path === undefined ? { stage } : { stage, path });
+    total: number,
+) {
+    return (completed: number, note?: string, conflictCopy?: string) =>
+        options?.onProgress?.({ stage, completed, total, note, conflictCopy });
 }
 
 function staleLocalError(path: string): Error {
@@ -340,11 +355,10 @@ async function chooseConflictCopy(
 
         const alreadyRemote = state.kind === "active";
         if (alreadyRemote && state.kind === "active") {
-            await readVerifiedRemote(candidate, state.version, io, options);
+            await readVerifiedRemote(candidate, state.version, io, options?.signal);
         }
 
         if (existing) {
-            emitProgress(options, "copy", candidate);
             return { path: candidate, needsPush: !alreadyRemote };
         }
 
@@ -354,7 +368,6 @@ async function chooseConflictCopy(
             if (!raced || await digestBuffer(raced.data) !== version.digest) {
                 continue;
             }
-            emitProgress(options, "copy", candidate);
             return { path: candidate, needsPush: !alreadyRemote };
         }
 
@@ -362,7 +375,6 @@ async function chooseConflictCopy(
         if (!createdFile || (await digestBuffer(createdFile.data)) !== version.digest) {
             throw new Error("Conflict copy could not be verified after creation: " + candidate);
         }
-        emitProgress(options, "copy", candidate);
         return { path: candidate, needsPush: !alreadyRemote };
     }
 
@@ -383,26 +395,16 @@ async function readVerifiedRemote(
     path: string,
     version: RemoteSyncVersion,
     io: PreservingSyncIO,
-    options?: ExecutePreservingSyncOptions
+    signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
-    abortIfNeeded(options?.signal);
+    abortIfNeeded(signal);
     await io.verifyRemote();
-    emitProgress(options, "read-remote", path);
     const data = await io.readRemote(path, version.zipName);
     if ((await digestBuffer(data)) !== version.digest) {
         throw new Error("Remote file failed digest verification: " + path);
     }
     await io.verifyRemote();
     return data;
-}
-
-async function verifyRemoteContent(
-    path: string,
-    version: RemoteSyncVersion,
-    io: PreservingSyncIO,
-    options?: ExecutePreservingSyncOptions
-): Promise<void> {
-    await readVerifiedRemote(path, version, io, options);
 }
 
 async function assertCurrentLocal(io: PreservingSyncIO, path: string, expectedDigest: string): Promise<ArrayBuffer> {
@@ -446,13 +448,17 @@ async function validateAndPull(
         requireLocal(item.path, item.local.digest);
     }
 
+    const reportVerify = reportStage(options, "verify", localRequirements.size);
     abortIfNeeded(options?.signal);
-    emitProgress(options, "verify");
+    if (localRequirements.size > 0) {
+        reportVerify(0, "Checking backup catalogue");
+    }
     await io.verifyRemote();
 
+    let verified = 0;
     for (const [path, expectedDigest] of localRequirements) {
         abortIfNeeded(options?.signal);
-        emitProgress(options, "read-local", path);
+        reportVerify(verified, path);
         const current = await io.readLocal(path);
         if (expectedDigest === null) {
             if (current !== null) {
@@ -461,6 +467,7 @@ async function validateAndPull(
         } else if (!current || (await digestBuffer(current.data)) !== expectedDigest) {
             throw staleLocalError(path);
         }
+        reportVerify(++verified, path);
     }
 
     for (const item of plan.same) {
@@ -477,11 +484,12 @@ async function validateAndPull(
     }
 
     const pulled: string[] = [];
+    const reportPull = reportStage(options, "pull", plan.pulls.length);
     for (const item of plan.pulls) {
         abortIfNeeded(options?.signal);
-        emitProgress(options, "pull", item.path);
         assertPlannedRemote(remote, item.path, item);
-        const data = await readVerifiedRemote(item.path, item, io, options);
+        reportPull(pulled.length, item.path);
+        const data = await readVerifiedRemote(item.path, item, io, options?.signal);
 
         if (item.expectedLocalDigest === null) {
             const current = await io.readLocal(item.path);
@@ -502,6 +510,7 @@ async function validateAndPull(
         }
         pulled.push(item.path);
         common.set(item.path, item.digest);
+        reportPull(pulled.length, item.path);
     }
 
     return { common, pulled };
@@ -522,13 +531,16 @@ async function prepareCopiesAndPush(
     const conflictCopies: PreparedConflictCopy[] = [];
     const copyPaths: string[] = [];
     const copyPathSet = new Set<string>();
-    for (const item of plan.conflicts) {
+    const reportCopy = reportStage(options, "copy", plan.conflicts.length);
+    for (const [completed, item] of plan.conflicts.entries()) {
         abortIfNeeded(options?.signal);
+        reportCopy(completed, item.path);
         assertPlannedRemote(remote, item.path, item.remote);
-        await verifyRemoteContent(item.path, item.remote, io, options);
+        await readVerifiedRemote(item.path, item.remote, io, options?.signal);
 
         const localData = await assertCurrentLocal(io, item.path, item.local.digest);
         const copy = await chooseConflictCopy(item.path, item.local, localData, remote, io, options);
+        reportCopy(completed + 1, copy.path, copy.path);
         if (!copyPathSet.has(copy.path)) {
             copyPathSet.add(copy.path);
             copyPaths.push(copy.path);
@@ -558,13 +570,19 @@ async function prepareCopiesAndPush(
     const pushVersions = [...pushByPath.values()].sort((left, right) => left.path.localeCompare(right.path));
     const pushed: string[] = [];
     if (pushVersions.length > 0) {
+        const reportVerifyPush = reportStage(options, "verify-push", pushVersions.length);
+        reportVerifyPush(0, "Checking backup catalogue");
         await io.verifyRemote();
-        for (const version of pushVersions) {
+        for (const [completed, version] of pushVersions.entries()) {
             abortIfNeeded(options?.signal);
-            emitProgress(options, "push", version.path);
+            reportVerifyPush(completed, version.path);
             await assertCurrentLocal(io, version.path, version.digest);
+            reportVerifyPush(completed + 1, version.path);
         }
-        await io.push(pushVersions);
+        const reportPush = reportStage(options, "push", pushVersions.length);
+        reportPush(0, "Preparing backup ZIPs");
+        await io.push(pushVersions, (note, publishedFiles) => reportPush(publishedFiles, note));
+        reportPush(pushVersions.length, "Checking backup catalogue");
         await io.verifyRemote();
         pushed.push(...pushVersions.map((version) => version.path));
         for (const version of pushVersions) {
@@ -589,10 +607,12 @@ async function verifyCopiesAndReplaceOriginals(
     options: ExecutePreservingSyncOptions | undefined,
     common: Map<string, string>
 ): Promise<void> {
-    for (const item of conflicts) {
+    const reportReplace = reportStage(options, "replace", conflicts.length);
+    for (const [completed, item] of conflicts.entries()) {
         abortIfNeeded(options?.signal);
+        reportReplace(completed, item.path);
         assertPlannedRemote(remote, item.path, item.remote);
-        const data = await readVerifiedRemote(item.path, item.remote, io, options);
+        const data = await readVerifiedRemote(item.path, item.remote, io, options?.signal);
 
         const copyPath = conflictCopies.find((copy) => copy.originalPath === item.path)?.copy.path;
         if (!copyPath) {
@@ -601,13 +621,13 @@ async function verifyCopiesAndReplaceOriginals(
         await assertCurrentLocal(io, copyPath, item.local.digest);
         await assertCurrentLocal(io, item.path, item.local.digest);
         await io.verifyRemote();
-        emitProgress(options, "replace", item.path);
         await io.replaceLocal(item.path, item.local.digest, cloneBuffer(data), item.remote.mtime);
         const saved = await io.readLocal(item.path);
         if (!saved || (await digestBuffer(saved.data)) !== item.remote.digest) {
             throw new Error("Conflict replacement could not be verified after writing: " + item.path);
         }
         common.set(item.path, item.remote.digest);
+        reportReplace(completed + 1, item.path);
     }
 }
 
@@ -627,12 +647,14 @@ export async function executePreservingSync(
     );
     await verifyCopiesAndReplaceOriginals(plan.conflicts, conflictCopies, remote, io, options, common);
 
-    for (const version of pushVersions) {
+    const reportPublished = reportStage(options, "verify-published", pushVersions.length);
+    for (const [completed, version] of pushVersions.entries()) {
+        reportPublished(completed, version.path);
         await assertCurrentLocal(io, version.path, version.digest);
+        reportPublished(completed + 1, version.path);
     }
     await io.verifyRemote();
     abortIfNeeded(options?.signal);
-    emitProgress(options, "complete");
     return {
         common,
         copies: copyPaths,

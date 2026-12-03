@@ -245,25 +245,37 @@ Deno.test("planner holds confirmed deletions and transmits new one-sided files",
     });
     await io.seedRemote("seen-remote.md", "current");
     await io.seedRemote("new-remote.md", "remote-new");
+    for (const path of ["edited-here.md", "unverified.md", "already-deleted.md"]) {
+        io.remote[path] = { ...io.remote["remote-deleted.md"], filename: path };
+    }
+    io.remote["unavailable.md"] = { filename: "unavailable.md", digest: "", mtime: 0, history: [] };
 
+    const matchedDigest = await digestText("old-remote");
     const local = new Map<string, SyncVersion>([
-        ["remote-deleted.md", version(await digestText("old-remote"))],
+        ["remote-deleted.md", version(matchedDigest)],
+        ["edited-here.md", version(await digestText("local edit"))],
+        ["unverified.md", version(matchedDigest)],
         ["new-local.md", version(await digestText("local-new"))],
         ["seen-local.md", version(await digestText("local-content"))],
     ]);
     const common = new Map([
-        ["remote-deleted.md", await digestText("old-remote")],
+        ["remote-deleted.md", matchedDigest],
+        ["edited-here.md", matchedDigest],
         ["seen-remote.md", await digestText("previous")],
         ["seen-local.md", await digestText("previous")],
         ["absent-everywhere.md", await digestText("previous")],
     ]);
 
     const plan = planPreservingSync(local, io.remote, common);
-    assertEquals(
-        plan.holds.map((item) => item.path),
-        ["absent-everywhere.md", "remote-deleted.md", "seen-local.md", "seen-remote.md"],
-        "Previously seen missing paths and remote tombstones should be held"
-    );
+    assertEquals(plan.holds, [
+        { path: "absent-everywhere.md", reason: "missing-from-backup" },
+        { path: "edited-here.md", reason: "local-edit" },
+        { path: "remote-deleted.md", reason: "remote-deletion", expectedLocalDigest: matchedDigest },
+        { path: "seen-local.md", reason: "missing-from-backup" },
+        { path: "seen-remote.md", reason: "missing-from-vault" },
+        { path: "unavailable.md", reason: "unavailable" },
+        { path: "unverified.md", reason: "no-common-version" },
+    ], "Only explicit remote deletions of matching local files are eligible for application");
     assertEquals(
         plan.pushes.map((item) => item.path),
         ["new-local.md"],
@@ -313,7 +325,7 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
     const plan = planPreservingSync(await scanLocal(io), io.remote, new Map());
     const events: string[] = [];
     const result = await executePreservingSync(plan, io.remote, io, {
-        onProgress: (event) => events.push(event.path ? `${event.stage}:${event.path}` : event.stage),
+        onProgress: ({ stage, completed, total }) => events.push(`${stage}:${completed}/${total}`),
     });
 
     assertEquals(
@@ -328,16 +340,23 @@ Deno.test("executor applies valid pulls before pushes while holding deletion pat
     );
     assertEquals(result.pulled, ["download.md"], "Pull result should name the local write");
     assertEquals(result.pushed, ["upload.md"], "Push result should name the published path");
-    assertEquals(result.held, [{ path: "deleted.md", reason: "deletion" }], "Tombstone should remain held");
+    assertEquals(result.held, [{ path: "deleted.md", reason: "no-common-version" }], "A tombstone without a common version should remain held");
     assertEquals(
         [...result.common.keys()].sort(),
         ["download.md", "upload.md"],
         "Only converged paths advance the common hashes"
     );
+    assertEquals(
+        events.filter((event) => event.startsWith("pull:")),
+        ["pull:0/1", "pull:1/1"],
+        "Pull progress should advance from zero to the verified file count"
+    );
     assert(
-        events.indexOf("pull:download.md") < events.indexOf("push:upload.md"),
+        events.indexOf("pull:1/1") < events.indexOf("push:0/1"),
         "Ordinary pulls should complete before pushes"
     );
+    assertEquals(events.at(-1), "verify-published:1/1", "The final check should finish after publication");
+    assert(events.includes("verify-push:1/1"), "Pre-push verification should count all files");
 });
 
 Deno.test("a failed pull stops before any push", async () => {
@@ -348,10 +367,16 @@ Deno.test("a failed pull stops before any push", async () => {
     io.corruptRemote("download.md", zipName, "corrupt-content");
     const plan = planPreservingSync(await scanLocal(io), io.remote, new Map());
 
+    const completed: number[] = [];
     await assertRejects(
-        () => executePreservingSync(plan, io.remote, io),
+        () => executePreservingSync(plan, io.remote, io, {
+            onProgress: (event) => {
+                if (event.stage === "pull") completed.push(event.completed);
+            },
+        }),
         "Corrupt pull bytes should fail before publication"
     );
+    assertEquals(completed, [0], "A failed pull should not advance the count");
     assertEquals(io.pushes.length, 0, "Push phase must not start after a pull failure");
     assertEquals(io.remote["upload.md"], undefined, "Failed pull must leave unrelated local-only content unpublished");
 });
@@ -419,7 +444,19 @@ Deno.test("executor preserves a conflict copy across publish failure and retry",
 
     io.addLocal(conflictCopy, "local-version", localMtime);
     const retryPlan = planPreservingSync(await scanLocal(io), io.remote, common);
-    const result = await executePreservingSync(retryPlan, io.remote, io);
+    const conflictProgress: string[] = [];
+    const result = await executePreservingSync(retryPlan, io.remote, io, {
+        onProgress: ({ stage, completed, total }) => {
+            if (stage === "copy" || stage === "replace") {
+                conflictProgress.push(`${stage}:${completed}/${total}`);
+            }
+        },
+    });
+    assertEquals(
+        conflictProgress,
+        ["copy:0/1", "copy:1/1", "replace:0/1", "replace:1/1"],
+        "A reused conflict copy and the verified replacement each complete their own stage"
+    );
 
     assertEquals(
         textOf(io.local.get("note.md")!.data),
