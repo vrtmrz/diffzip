@@ -470,6 +470,77 @@ Deno.test("differential backup: prepares content during TOC checks and puts late
     assertEquals(parseBackupInfo(firstZip[InfoFile])["gone.md"].missing, true, "embed the merged catalogue");
 });
 
+Deno.test("differential backup: starts a ready path while another check in its group is pending", async () => {
+    const toc: FileInfos = {
+        "slow.md": tocEntry("old slow"),
+        "ready.md": tocEntry("old ready"),
+    };
+    const vault = { ...makeVault({
+        "slow.md": { content: textBuffer("slow change"), mtime: today.getTime() },
+        "ready.md": { content: textBuffer("ready change"), mtime: today.getTime() },
+    }), type: StorageAccessorTypes.DIRECT };
+    const readBinary = vault.readBinary.bind(vault);
+    let slowCheckFinished = false;
+    let readyReadEarly = false;
+    vault.isFileExists = async (path) => {
+        if (path === "slow.md") {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            slowCheckFinished = true;
+        }
+        return true;
+    };
+    vault.readBinary = async (path) => {
+        if (path === "ready.md") {
+            readyReadEarly = !slowCheckFinished;
+        }
+        return await readBinary(path);
+    };
+
+    const changes = await collect(detectChangedFiles(
+        false, false, mockProgress(), mockProgress(), () => {},
+        toc, ["slow.md", "ready.md"], vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+    ));
+
+    assert(readyReadEarly, "hand off a checked path while the other lookup is still pending");
+    assertEquals(changes.map((change) => change.filename), ["slow.md", "ready.md"],
+        "preserve Vault order when handing prepared files to the ZIP planner");
+});
+
+Deno.test("differential backup: scans paths left behind when the read-ahead stream closes", async () => {
+    const paths = Array.from({ length: 40 }, (_, i) => `new-${i}.md`);
+    const toc: FileInfos = { "deleted.md": tocEntry("old deleted") };
+    const vault = makeVault(Object.fromEntries(paths.map((path) => [path, {
+        content: textBuffer(path), mtime: today.getTime(),
+    }])));
+    const reads: string[] = [];
+    const readBinary = vault.readBinary.bind(vault);
+    let releaseCheck = () => {};
+    const pendingCheck = new Promise<void>((resolve) => { releaseCheck = resolve; });
+    vault.isFileExists = async () => {
+        await pendingCheck;
+        return false;
+    };
+    vault.readBinary = async (path) => {
+        if (reads.length === 0) {
+            releaseCheck();
+        }
+        reads.push(path);
+        return await readBinary(path);
+    };
+    const timeout = setTimeout(releaseCheck, 1000);
+    try {
+        const changes = await collect(detectChangedFiles(
+            false, false, mockProgress(), mockProgress(), () => {},
+            toc, paths, vault, "backups", () => {}, () => {}, () => {}, "/", baseSettings, today,
+        ));
+        assertEquals(reads, paths, "read each current file once despite discarding queued work");
+        assertEquals(changes.map((change) => change.filename), ["deleted.md", ...paths],
+            "emit every file and preserve the deletion barrier");
+    } finally {
+        clearTimeout(timeout);
+    }
+});
+
 Deno.test("differential backup: defers file bytes above the read-ahead budget", async () => {
     const toc: FileInfos = { "gone.md": tocEntry("deleted-digest") };
     const content = new ArrayBuffer(5 * 1024 * 1024);

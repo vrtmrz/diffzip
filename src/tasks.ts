@@ -46,7 +46,7 @@ async function* detectMissingFiles(
     throwIfCancelled: () => void,
     log: (message: string) => void,
     modifiedTime: number,
-    onChecked: (count: number) => void,
+    onFileReady: (filename: string) => void,
 ): AsyncGenerator<TocUpdate, void, void> {
     progress.total = entries.length;
     // Normal vault lookups use Obsidian's in-memory index.
@@ -58,7 +58,7 @@ async function* detectMissingFiles(
     let nextUiTurnAt = nextReportAt;
 
     const checkEntry = async ([filename, info]: [string, FileInfo]) => {
-        const missing = !info.missing && !(await vault.isFileExists(vault.normalizePath(filename))) && !skipDeleted;
+        const missing = !info.missing && !(await vault.isFileExists(vault.normalizePath(filename)));
         const now = performance.now();
         checkedEntries++;
         if (reportedEntries === 0 || checkedEntries === entries.length
@@ -72,7 +72,10 @@ async function* detectMissingFiles(
             // Let the progress dialogue paint and handle cancellation during long scans.
             await delay(0);
         }
-        return missing ? filename : undefined;
+        if (!missing) {
+            onFileReady(filename);
+        }
+        return missing && !skipDeleted ? filename : undefined;
     };
 
     for (let start = 0; start < entries.length; start += batchSize) {
@@ -87,7 +90,6 @@ async function* detectMissingFiles(
                 return result.value;
             });
         throwIfCancelled();
-        onChecked(Math.min(start + batchSize, entries.length));
         for (const filename of missingPaths) {
             if (filename !== undefined) {
                 log(`File ${filename} is missing`);
@@ -95,6 +97,87 @@ async function* detectMissingFiles(
             }
         }
     }
+}
+
+function startFileReadAhead(
+    paths: string[],
+    toc: FileInfos,
+    prepare: (path: string, maxBytes: number) => Promise<PrepFile | "deferred" | undefined>,
+) {
+    const positions = new Map<string, number>();
+    paths.forEach((path, index) => positions.set(path, index));
+    const inspected = new Uint8Array(paths.length);
+    const files = new Map<number, PrepFile>();
+    let controller: ReadableStreamDefaultController<number> | undefined;
+    const input = new ReadableStream<number>({
+        start(stream) { controller = stream; },
+        cancel() { controller = undefined; },
+    }, { highWaterMark: MAX_READ_AHEAD_FILES });
+    const reader = input.getReader();
+    const offer = (path: string) => {
+        const index = positions.get(path);
+        // A full stream can leave paths for the regular scan without holding up TOC checks.
+        if (index !== undefined && controller && (controller.desiredSize ?? 0) > 0) {
+            controller.enqueue(index);
+        }
+    };
+
+    const pending = (async () => {
+        let bufferedBytes = 0;
+        try {
+            while (files.size < MAX_READ_AHEAD_FILES && bufferedBytes < MAX_READ_AHEAD_BYTES) {
+                const next = await reader.read();
+                if (next.done || !controller) {
+                    return;
+                }
+                const index = next.value;
+                const file = await prepare(paths[index], MAX_READ_AHEAD_BYTES - bufferedBytes);
+                if (file === "deferred") {
+                    continue;
+                }
+                inspected[index] = 1;
+                if (file) {
+                    files.set(index, file);
+                    bufferedBytes += file.size;
+                }
+            }
+        } finally {
+            await reader.cancel();
+        }
+    })();
+    void pending.catch(() => undefined);
+
+    for (const path of positions.keys()) {
+        if (Object.prototype.hasOwnProperty.call(toc, path)) {
+            break;
+        }
+        offer(path);
+    }
+
+    let closing: Promise<void> | undefined;
+    return {
+        offer,
+        take(index: number) {
+            if (!inspected[index]) {
+                return;
+            }
+            const file = files.get(index);
+            files.delete(index);
+            return file ?? null;
+        },
+        close() {
+            closing ??= (async () => {
+                try {
+                    await reader.cancel();
+                    await pending;
+                } finally {
+                    positions.clear();
+                    reader.releaseLock();
+                }
+            })();
+            return closing;
+        },
+    };
 }
 
 export async function* detectChangedFiles(
@@ -120,33 +203,6 @@ export async function* detectChangedFiles(
         !path.startsWith(backupFolder + sep) && !path.startsWith(settings.restoreFolder + sep)
     );
     checkingProgress.total = paths.length;
-
-    const checkPositions = new Map<string, number>();
-    if (paths.length > 0) {
-        entries.forEach(([filename, entry], index) => {
-            if (!entry.missing) {
-                checkPositions.set(filename, index + 1);
-            }
-        });
-    }
-
-    let checkedThrough = 0;
-    let waiting: { count: number; resume: () => void } | undefined;
-    const waitForChecks = (count: number) => {
-        if (count <= checkedThrough) {
-            return;
-        }
-        // The file reader has at most one outstanding wait.
-        return new Promise<void>((resume) => { waiting = { count, resume }; });
-    };
-    const checked = (count: number) => {
-        checkedThrough = count;
-        if (waiting && waiting.count <= count) {
-            const { resume } = waiting;
-            waiting = undefined;
-            resume();
-        }
-    };
 
     let stopped = false;
     const throwIfStopped = () => {
@@ -209,53 +265,25 @@ export async function* detectChangedFiles(
         }
     };
 
-    const readyFiles: PrepFile[] = [];
-    let nextPath = 0;
-    const readAhead = async () => {
-        let bufferedBytes = 0;
-        while (checkedThrough < entries.length && nextPath < paths.length
-            && readyFiles.length < MAX_READ_AHEAD_FILES && bufferedBytes < MAX_READ_AHEAD_BYTES) {
-            const path = paths[nextPath];
-            const ownCheck = waitForChecks(checkPositions.get(path) ?? 0);
-            if (ownCheck) {
-                await ownCheck;
-            }
-            if (checkedThrough === entries.length) {
-                return;
-            }
-            const file = await prepareFile(path, MAX_READ_AHEAD_BYTES - bufferedBytes);
-            if (file === "deferred") {
-                return;
-            }
-            nextPath++;
-            if (file) {
-                readyFiles.push(file);
-                bufferedBytes += file.size;
-            }
-        }
-    };
-
-    const pending = readAhead();
-    void pending.catch(() => undefined);
+    const readAhead = entries.length > 0 && paths.length > 0 ? startFileReadAhead(paths, toc, prepareFile) : undefined;
     try {
         // The planner receives every deletion before any prepared file.
-        yield* detectMissingFiles(entries, vaultAccess, missingFileProgress, skipDeleted, throwIfCancelled, log, today.getTime(), checked);
-        await pending;
-        checkPositions.clear();
-        for (let ready = readyFiles.shift(); ready; ready = readyFiles.shift()) {
-            throwIfCancelled();
-            yield ready;
-        }
-        for (; nextPath < paths.length; nextPath++) {
-            const file = await prepareFile(paths[nextPath]);
+        yield* detectMissingFiles(
+            entries, vaultAccess, missingFileProgress, skipDeleted, throwIfCancelled, log, today.getTime(),
+            (filename) => readAhead?.offer(filename),
+        );
+        await readAhead?.close();
+        for (const [index, path] of paths.entries()) {
+            const early = readAhead?.take(index);
+            const file = early === undefined ? await prepareFile(path) : early;
             if (file && file !== "deferred") {
+                throwIfCancelled();
                 yield file;
             }
         }
     } finally {
         stopped = true;
-        checked(entries.length);
-        await pending.catch(() => undefined);
+        await readAhead?.close().catch(() => undefined);
     }
 }
 
@@ -360,7 +388,7 @@ export async function* packBatches(
             fileArchivedProgress.note = `Archiving: ${ellipsisMiddle(file.filename)}`;
             zip.addFile(file.content, file.filename, { mtime: file.mtime }, (prog, total, finished) => {
                 if (!finished) {
-                    fileProcessingProgress.note = `Archiving: ${ellipsisMiddle(file.filename)}`;
+                    fileProcessingProgress.note = `Compressing: ${ellipsisMiddle(file.filename)}`;
                     fileProcessingProgress.total = total;
                     fileProcessingProgress.value = prog;
                 } else {

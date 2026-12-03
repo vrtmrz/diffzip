@@ -479,24 +479,24 @@ export default class DiffZipBackupPlugin extends Plugin {
         } as const;
 
         const missingFileProgress = new ProgressFragment({
-            title: "Checking file and TOC",
+            title: "Checking for Deleted Files",
             ...fragmentOption,
         });
         const checkingProgress = new ProgressFragment({
-            title: "Check and Archiving Files",
+            title: "Checking File Contents",
             ...fragmentOption,
         });
         const fileProcessingProgress = new ProgressFragment({
-            title: "File Processing",
+            title: "Compressing Current File",
             formatNumeric: (value, total) => `${humanReadableSize(value)} / ${humanReadableSize(total)}`,
             ...fragmentOption,
         });
         const fileArchivedProgress = new ProgressFragment({
-            title: "Archiving Files",
+            title: "Files Added to ZIP",
             ...fragmentOption,
         });
         const uploadingProgress = new ProgressFragment({
-            title: "Committing ZIP Files",
+            title: "Saving ZIP Files",
             formatNumeric: (value, total) => `${humanReadableSize(value)} / ${humanReadableSize(total)}`,
             ...fragmentOption,
         });
@@ -538,9 +538,12 @@ export default class DiffZipBackupPlugin extends Plugin {
         };
 
         try {
+            missingFileProgress.note = "Loading backup catalogue";
             const { target, catalogue } = await this.openBackupSession();
             const { storage, folder } = target;
+            missingFileProgress.note = "Listing Vault files";
             const allFiles = await this.getAllFiles();
+            missingFileProgress.note = "";
             const toc = catalogue.toc;
             // Detect eligible files and group them within the configured limits.
             const maxTotalSizeInZip = positiveMebibytes(storage.settings.maxTotalSizeInZip);
@@ -596,7 +599,7 @@ export default class DiffZipBackupPlugin extends Plugin {
                 },
                 async (nextToc) => {
                     throwIfCancelled();
-                    uploadingProgress.note = "Publishing backup information";
+                    uploadingProgress.note = "Updating backup catalogue";
                     await catalogue.publish(nextToc);
                 },
                 full ? "whole-run" : "per-batch",
@@ -614,6 +617,7 @@ export default class DiffZipBackupPlugin extends Plugin {
             );
             progressDialog.finish("Backup completed.");
         } catch (e) {
+            missingFileProgress.note = "";
             if (e === cancelledError) {
                 finishCancelled();
                 return;
