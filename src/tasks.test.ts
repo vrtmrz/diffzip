@@ -506,6 +506,59 @@ Deno.test("differential backup: starts a ready path while another check in its g
         "preserve Vault order when handing prepared files to the ZIP planner");
 });
 
+Deno.test("differential backup: reports a speculative read failure in Vault order", async () => {
+    const toc: FileInfos = {
+        "later.md": tocEntry("old later"),
+        "first.md": tocEntry("old first"),
+        "second.md": tocEntry("old second"),
+    };
+    const vault = { ...makeVault(Object.fromEntries(Object.keys(toc).map((path) => [path, {
+        content: textBuffer(path), mtime: today.getTime(),
+    }]))), type: StorageAccessorTypes.DIRECT };
+    const readBinary = vault.readBinary.bind(vault);
+    const failure = new Error("Later read failed");
+    vault.isFileExists = async (path) => {
+        if (path !== "later.md") {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+        return true;
+    };
+    vault.readBinary = async (path) => {
+        if (path === "later.md") {
+            throw failure;
+        }
+        return await readBinary(path);
+    };
+
+    const batches = planBatches(detectChangedFiles(
+        false, false, mockProgress(), mockProgress(), () => {},
+        toc, ["first.md", "second.md", "later.md"], vault, "backups",
+        () => {}, () => {}, () => {}, "/", baseSettings, today,
+    ), 1, 0);
+    try {
+        let first: IteratorResult<import("./tasks.ts").PlannedBatch, void> | undefined;
+        try {
+            first = await batches.next();
+        } catch (error) {
+            assert(error !== failure, "a later speculative failure must allow the earlier batch to be produced");
+            throw error;
+        }
+        assert(first && !first.done, "produce the first batch before the later exception");
+        if (first && !first.done) {
+            assertEquals(first.value.files.map((file) => file.filename), ["first.md"], "preserve the first batch");
+        }
+        let caught: unknown;
+        try {
+            await batches.next();
+        } catch (error) {
+            caught = error;
+        }
+        assert(caught === failure, "propagate the original error at the later path");
+    } finally {
+        await batches.return();
+    }
+});
+
 Deno.test("differential backup: scans paths left behind when the read-ahead stream closes", async () => {
     const paths = Array.from({ length: 40 }, (_, i) => `new-${i}.md`);
     const toc: FileInfos = { "deleted.md": tocEntry("old deleted") };

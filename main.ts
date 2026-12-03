@@ -479,7 +479,7 @@ export default class DiffZipBackupPlugin extends Plugin {
         } as const;
 
         const missingFileProgress = new ProgressFragment({
-            title: "Checking for Deleted Files",
+            title: full ? "Preparing Backup" : "Checking for Deleted Files",
             ...fragmentOption,
         });
         const checkingProgress = new ProgressFragment({

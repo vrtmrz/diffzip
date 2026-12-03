@@ -108,6 +108,7 @@ function startFileReadAhead(
     paths.forEach((path, index) => positions.set(path, index));
     const inspected = new Uint8Array(paths.length);
     const files = new Map<number, PrepFile>();
+    let readFailure: { index: number; error: unknown } | undefined;
     let controller: ReadableStreamDefaultController<number> | undefined;
     const input = new ReadableStream<number>({
         start(stream) { controller = stream; },
@@ -131,7 +132,14 @@ function startFileReadAhead(
                     return;
                 }
                 const index = next.value;
-                const file = await prepare(paths[index], MAX_READ_AHEAD_BYTES - bufferedBytes);
+                let file;
+                try {
+                    file = await prepare(paths[index], MAX_READ_AHEAD_BYTES - bufferedBytes);
+                } catch (error) {
+                    // A speculative read must fail at its position in the normal scan.
+                    readFailure = { index, error };
+                    return;
+                }
                 if (file === "deferred") {
                     continue;
                 }
@@ -158,6 +166,9 @@ function startFileReadAhead(
     return {
         offer,
         take(index: number) {
+            if (readFailure?.index === index) {
+                throw readFailure.error;
+            }
             if (!inspected[index]) {
                 return;
             }
@@ -274,6 +285,7 @@ export async function* detectChangedFiles(
         );
         await readAhead?.close();
         for (const [index, path] of paths.entries()) {
+            throwIfCancelled();
             const early = readAhead?.take(index);
             const file = early === undefined ? await prepareFile(path) : early;
             if (file && file !== "deferred") {
